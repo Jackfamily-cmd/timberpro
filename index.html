@@ -1615,6 +1615,22 @@
           actualRepaymentFx: null
         },
         {
+          id: 'sp-1b',
+          name: '北美白橡 [2612-B櫃]',
+          enName: 'American White Oak',
+          origin: '美國賓州',
+          spec: 'FAS 4/4"×6"×8\'',
+          costMbf: 4520,
+          miscTwdPerCai: 12,
+          sellPrice: 265,
+          stockCai: 3400,
+          thresholdCai: 2500,
+          lcMaturityDate: '2027-05-28',
+          lcFeePct: 3.1,
+          lcStatus: 'provisional',
+          actualRepaymentFx: null
+        },
+        {
           id: 'sp-2',
           name: '美國黑胡桃',
           enName: 'American Black Walnut',
@@ -1934,19 +1950,1390 @@
     // ========================================================================
     // L/C & FX CALCULATION ENGINE & RESERVED INVENTORY HELPER
     // ========================================================================
+    // Normalize species base name by stripping bracketed batch tags like [2612-B櫃]
+    function getBaseSpeciesKey(nameStr) {
+      return String(nameStr || '')
+        .replace(/\[.*?\]/g, '')
+        .replace(/（.*?）/g, '')
+        .replace(/\(.*?\)/g, '')
+        .trim()
+        .toLowerCase();
+    }
+
+    function getCleanDisplaySpeciesName(sp) {
+      const cleanZh = String(sp.name || '').replace(/\[.*?\]/g, '').trim();
+      return sp.enName ? `${cleanZh} (${sp.enName})` : cleanZh;
+    }
+
+    function getBatchTag(sp) {
+      const m = String(sp.name || '').match(/\[(.*?)\]/);
+      return m ? m[1] : sp.id.toUpperCase();
+    }
+
     function getReservedCaiForSpecies(spId) {
       if (!spId) return 0;
       let reserved = 0;
       state.orders.forEach(ord => {
         if (ord.status === 'pending' && Array.isArray(ord.items)) {
           ord.items.forEach(it => {
-            if (it.speciesId === spId) {
+            if (Array.isArray(it.allocations) && it.allocations.length > 0) {
+              it.allocations.forEach(al => {
+                if (al.speciesId === spId) {
+                  reserved += Number(al.quotedCai ?? al.cai) || 0;
+                }
+              });
+            } else if (it.speciesId === spId) {
               reserved += Number(it.quotedCai ?? it.cai) || 0;
             }
           });
         }
       });
       return Math.round(reserved * 10) / 10;
+    }
+
+    // Auto-splits requested Cai across matching batches (primary batch first, then FIFO/other batches of same species)
+    function buildCrossBatchAllocations(primarySpId, requestedCai) {
+      const primarySp = state.species.find(s => s.id === primarySpId);
+      if (!primarySp) return null;
+
+      const primaryAvail = Math.max(0, Math.round((primarySp.stockCai - getReservedCaiForSpecies(primarySp.id)) * 10) / 10);
+      const baseKey = getBaseSpeciesKey(primarySp.name);
+
+      // Find all matching batches with same base species name & spec (or same enName & spec)
+      const siblingBatches = state.species.filter(s => {
+        if (s.id === primarySp.id) return false;
+        const sameBase = getBaseSpeciesKey(s.name) === baseKey || (s.enName && primarySp.enName && s.enName.toLowerCase() === primarySp.enName.toLowerCase());
+        return sameBase && s.spec.trim() === primarySp.spec.trim();
+      });
+
+      const candidateBatches = [primarySp, ...siblingBatches];
+      let remaining = Number(requestedCai.toFixed(1));
+      const allocations = [];
+
+      candidateBatches.forEach((batch, idx) => {
+        if (remaining <= 0) return;
+        const avail = Math.max(0, Math.round((batch.stockCai - getReservedCaiForSpecies(batch.id)) * 10) / 10);
+        const isLastCandidate = idx === candidateBatches.length - 1;
+
+        let take = 0;
+        if (isLastCandidate) {
+          // Last batch absorbs any remainder even if exceeding stock (allows pre-selling incoming stock)
+          take = remaining;
+        } else if (avail > 0) {
+          take = Math.min(avail, remaining);
+        }
+
+        if (take > 0) {
+          allocations.push({
+            speciesId: batch.id,
+            batchLabel: batch.name,
+            quotedCai: Number(take.toFixed(1)),
+            cai: Number(take.toFixed(1)),
+            returnedCai: 0,
+            costUsdBf: Number((batch.costMbf / 1000).toFixed(4)),
+            lcFeePct: batch.lcFeePct ?? 3.0,
+            miscTwdPerCai: batch.miscTwdPerCai ?? 0
+          });
+          remaining = Number((remaining - take).toFixed(1));
+        }
+      });
+
+      return {
+        allocations,
+        isSplit: allocations.length > 1,
+        primaryAvail
+      };
+    }
+// ... existing code ... -->
+    function selectSpeciesForQuote(spId) {
+      const sp = state.species.find(s => s.id === spId);
+      if (!sp) return;
+      document.getElementById('qi-species').value = getCleanDisplaySpeciesName(sp);
+      document.getElementById('qi-spec').value = sp.spec;
+      document.getElementById('qi-price').value = sp.sellPrice;
+      document.getElementById('qi-species-id').value = sp.id;
+      document.getElementById('qi-cost-usd-bf').value = (sp.costMbf / 1000).toFixed(4);
+      document.getElementById('qi-lc-fee').value = sp.lcFeePct ?? 3.0;
+      document.getElementById('qi-misc-twd').value = sp.miscTwdPerCai ?? 0;
+      closeModal('modal-quick-pick');
+      showToast(`已帶入「${sp.name}」，請輸入才數（若超量將自動跨櫃拆批）`);
+    }
+
+    function addQuoteItem() {
+      const species = document.getElementById('qi-species').value.trim();
+      const spec = document.getElementById('qi-spec').value.trim();
+      const cai = parseFloat(document.getElementById('qi-cai').value);
+      const price = parseFloat(document.getElementById('qi-price').value);
+      const speciesId = document.getElementById('qi-species-id').value;
+      const costUsdBf = parseFloat(document.getElementById('qi-cost-usd-bf').value) || 0;
+      const lcFeePct = parseFloat(document.getElementById('qi-lc-fee').value) || 0;
+      const miscTwdPerCai = parseFloat(document.getElementById('qi-misc-twd').value) || 0;
+
+      if (!species || !spec || isNaN(cai) || cai <= 0 || isNaN(price) || price <= 0) {
+        showToast('請完整填寫樹種、規格、才數與單價', 'error');
+        return;
+      }
+
+      const roundedCai = Number(cai.toFixed(1));
+      let allocations = null;
+      let splitNotice = '';
+
+      if (speciesId) {
+        const splitRes = buildCrossBatchAllocations(speciesId, roundedCai);
+        if (splitRes && splitRes.allocations.length > 0) {
+          allocations = splitRes.allocations;
+          if (splitRes.isSplit) {
+            const detailStr = allocations.map(a => `${a.batchLabel} ${a.cai}才`).join(' + ');
+            splitNotice = `已自動跨櫃拆批：${detailStr}（客戶報價單合併顯示為一行）`;
+          }
+        }
+      }
+
+      quoteItems.push({
+        species,
+        spec,
+        cai: roundedCai,
+        price: Math.round(price),
+        speciesId,
+        allocations,
+        costUsdBf,
+        lcFeePct,
+        miscTwdPerCai
+      });
+
+      document.getElementById('qi-species').value = '';
+      document.getElementById('qi-spec').value = '';
+      document.getElementById('qi-cai').value = '';
+      document.getElementById('qi-price').value = '';
+      document.getElementById('qi-species-id').value = '';
+      document.getElementById('qi-cost-usd-bf').value = '0';
+      document.getElementById('qi-lc-fee').value = '3.0';
+      document.getElementById('qi-misc-twd').value = '0';
+
+      renderQuoteItems();
+      if (splitNotice) {
+        showToast(splitNotice, 'success');
+      } else {
+        showToast('已加入報價明細清單', 'success');
+      }
+    }
+
+    function removeQuoteItem(index) {
+      quoteItems.splice(index, 1);
+      renderQuoteItems();
+    }
+
+    function getQuoteItemCostDetails(item) {
+      // Multi-batch cross-container allocation cost calculation
+      if (Array.isArray(item.allocations) && item.allocations.length > 0) {
+        let totalItemCost = 0;
+        let totalAllocCai = 0;
+        let hasCost = false;
+        let allSettled = true;
+        const breakdown = [];
+
+        item.allocations.forEach(al => {
+          const sp = al.speciesId ? state.species.find(s => s.id === al.speciesId) : null;
+          const costUsdBf = sp ? (sp.costMbf / 1000) : (al.costUsdBf || 0);
+          const lcFeePct = sp ? (sp.lcFeePct ?? 0) : (al.lcFeePct ?? 0);
+          const miscTwd = sp ? (sp.miscTwdPerCai ?? 0) : (al.miscTwdPerCai ?? 0);
+
+          let appliedFx = getEstimatedRepaymentFx();
+          let isSettled = false;
+
+          if (quoteFxMode === 'spot') {
+            appliedFx = Number(state.fx.spot);
+          } else if (sp && sp.lcStatus === 'settled' && Number(sp.actualRepaymentFx) > 0) {
+            appliedFx = Number(sp.actualRepaymentFx);
+            isSettled = true;
+          }
+
+          if (!isSettled) allSettled = false;
+          if (costUsdBf > 0) hasCost = true;
+
+          const effectiveUsdBf = costUsdBf * (1 + lcFeePct / 100);
+          const batchCostPerCai = costUsdBf > 0 ? (((effectiveUsdBf * appliedFx) / BF_TO_CAI_EXACT) + miscTwd) : 0;
+
+          totalItemCost += batchCostPerCai * al.cai;
+          totalAllocCai += al.cai;
+          breakdown.push({
+            batchLabel: sp ? sp.name : al.batchLabel,
+            cai: al.cai,
+            appliedFx,
+            isSettled,
+            lcFeePct,
+            miscTwd,
+            costPerCai: batchCostPerCai
+          });
+        });
+
+        const weightedCostPerCai = totalAllocCai > 0 ? (totalItemCost / totalAllocCai) : 0;
+        const first = breakdown[0] || {};
+        return {
+          costPerCai: weightedCostPerCai,
+          appliedFx: first.appliedFx || getEstimatedRepaymentFx(),
+          isSettled: allSettled,
+          lcFeePct: first.lcFeePct || 0,
+          miscTwd: first.miscTwd || 0,
+          hasCost,
+          isSplit: breakdown.length > 1,
+          breakdown
+        };
+      }
+
+      // Single batch fallback
+      const sp = item.speciesId ? state.species.find(s => s.id === item.speciesId) : null;
+      const costUsdBf = sp ? (sp.costMbf / 1000) : (item.costUsdBf || 0);
+      const lcFeePct = sp ? (sp.lcFeePct || 0) : (item.lcFeePct || 0);
+      const miscTwd = sp ? (sp.miscTwdPerCai || 0) : (item.miscTwdPerCai || 0);
+
+      let appliedFx = getEstimatedRepaymentFx();
+      let isSettled = false;
+
+      if (quoteFxMode === 'spot') {
+        appliedFx = Number(state.fx.spot);
+      } else if (sp && sp.lcStatus === 'settled' && Number(sp.actualRepaymentFx) > 0) {
+        appliedFx = Number(sp.actualRepaymentFx);
+        isSettled = true;
+      }
+
+      const effectiveUsdBf = costUsdBf * (1 + lcFeePct / 100);
+      const costPerCai = costUsdBf > 0 ? (((effectiveUsdBf * appliedFx) / BF_TO_CAI_EXACT) + miscTwd) : 0;
+
+      return { costPerCai, appliedFx, isSettled, lcFeePct, miscTwd, hasCost: costUsdBf > 0, isSplit: false, breakdown: [] };
+    }
+
+    function renderQuoteItems() {
+      const container = document.getElementById('q-items-container');
+      const countEl = document.getElementById('q-item-count');
+      const totalCaiEl = document.getElementById('q-total-cai');
+      const totalAmtEl = document.getElementById('q-total-amount');
+      const marginBadge = document.getElementById('q-margin-badge');
+
+      countEl.textContent = quoteItems.length;
+
+      if (quoteItems.length === 0) {
+        container.innerHTML = `<p class="text-center text-muted text-sm" style="padding: 18px 0;">尚未加入任何板材項目，請從上方新增或從樹種庫快選。</p>`;
+        totalCaiEl.textContent = '0.0 才';
+        totalAmtEl.textContent = 'NT$ 0';
+        marginBadge.textContent = '預估毛利 --%';
+        return;
+      }
+
+      let totalCai = 0;
+      let totalRevenue = 0;
+      let totalCostTwd = 0;
+      let hasCostInfo = false;
+      let allSettled = true;
+
+      container.innerHTML = quoteItems.map((item, idx) => {
+        const subTotal = Math.round(item.cai * item.price);
+        totalCai += item.cai;
+        totalRevenue += subTotal;
+
+        const cInfo = getQuoteItemCostDetails(item);
+        let marginHtml = '';
+        let splitBoxHtml = '';
+
+        if (cInfo.isSplit && cInfo.breakdown.length > 1) {
+          splitBoxHtml = `
+            <div style="margin-top:6px; background:var(--gold-bg); border:1px solid var(--gold-border); border-radius:6px; padding:6px 8px; font-size:11.5px;">
+              <div class="font-bold text-wood" style="margin-bottom:2px;">🔀 跨櫃自動拆批出庫（客戶報價單合併顯示一行）：</div>
+              ${cInfo.breakdown.map(b => `
+                <div style="display:flex; justify-content:space-between; color:var(--text-sub);">
+                  <span>• ${b.batchLabel}：<strong>${b.cai} 才</strong></span>
+                  <span class="mono">${b.isSettled ? `已鎖定 ${b.appliedFx}` : `暫估 ${b.appliedFx}`} ($${Math.round(b.costPerCai)}/才)</span>
+                </div>
+              `).join('')}
+            </div>
+          `;
+        }
+
+        if (cInfo.hasCost) {
+          hasCostInfo = true;
+          if (!cInfo.isSettled) allSettled = false;
+          totalCostTwd += cInfo.costPerCai * item.cai;
+          const itemMargin = ((item.price - cInfo.costPerCai) / item.price) * 100;
+          const statusTag = cInfo.isSplit
+            ? `跨櫃加權均價 (${cInfo.breakdown.length}櫃)`
+            : (quoteFxMode === 'spot'
+              ? `現賣 ${cInfo.appliedFx}`
+              : (cInfo.isSettled ? `✅ 已還款鎖定 ${cInfo.appliedFx}` : `⏳ 暫估還款 ${cInfo.appliedFx} (含L/C ${cInfo.lcFeePct}%)`));
+
+          marginHtml = `
+            <div style="margin-top:6px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
+              <span class="text-xs text-sub">${statusTag}</span>
+              <span class="badge ${itemMargin >= 15 ? 'badge-green' : 'badge-red'}">${cInfo.isSplit ? '加權' : '含息雜'}成本 $${Math.round(cInfo.costPerCai)}/才 (${cInfo.isSettled ? '真實' : '預估'}毛利 ${itemMargin.toFixed(1)}%)</span>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="quote-item-card">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+              <div>
+                <div class="font-bold text-base">${item.species} ${cInfo.isSplit ? '<span class="badge badge-gold">跨櫃湊貨</span>' : ''}</div>
+                <div class="text-xs text-sub">${item.spec}</div>
+              </div>
+              <button class="btn btn-subtle btn-sm text-red" onclick="removeQuoteItem(${idx})" style="padding:4px 9px; min-height:28px;">刪除</button>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color);">
+              <span class="text-sm mono">${item.cai} 才 × NT$ ${item.price}</span>
+              <strong class="mono text-wood">NT$ ${subTotal.toLocaleString()}</strong>
+            </div>
+            ${splitBoxHtml}
+            ${marginHtml}
+          </div>
+        `;
+      }).join('');
+
+      totalCaiEl.textContent = `${totalCai.toFixed(1)} 才`;
+      totalAmtEl.textContent = `NT$ ${totalRevenue.toLocaleString()}`;
+
+      if (hasCostInfo && totalRevenue > 0) {
+        const overallMargin = ((totalRevenue - totalCostTwd) / totalRevenue) * 100;
+        const marginType = (quoteFxMode === 'lc' && allSettled) ? '真實毛利' : '預估毛利';
+        marginBadge.textContent = `${marginType} ${overallMargin.toFixed(1)}%`;
+        marginBadge.className = 'badge ' + (overallMargin >= 15 ? 'badge-green' : 'badge-red');
+      } else {
+        marginBadge.textContent = '預估毛利 --%';
+        marginBadge.className = 'badge badge-gold';
+      }
+    }
+
+    function createOrderRecord(orderStatus) {
+      if (quoteItems.length === 0) {
+        showToast('請先加入至少一項報價板材明細', 'error');
+        return;
+      }
+      const client = document.getElementById('q-client').value.trim();
+      if (!client) {
+        showToast('請填寫客戶 / 木材行名稱', 'error');
+        return;
+      }
+      const contact = document.getElementById('q-contact').value.trim();
+      const date = document.getElementById('q-date').value || new Date().toISOString().slice(0, 10);
+      const note = document.getElementById('q-note').value.trim();
+
+      let totalCai = 0;
+      let totalAmount = 0;
+
+      const snapshotItems = quoteItems.map(item => {
+        totalCai += item.cai;
+        totalAmount += Math.round(item.cai * item.price);
+        const cInfo = getQuoteItemCostDetails(item);
+
+        let snapshotAllocations = null;
+        if (Array.isArray(item.allocations) && item.allocations.length > 0) {
+          snapshotAllocations = item.allocations.map(al => {
+            const sp = al.speciesId ? state.species.find(s => s.id === al.speciesId) : null;
+            const costUsdBf = sp ? (sp.costMbf / 1000) : (al.costUsdBf || 0);
+            const lcFeePct = sp ? (sp.lcFeePct ?? 0) : (al.lcFeePct ?? 0);
+            const miscTwd = sp ? (sp.miscTwdPerCai ?? 0) : (al.miscTwdPerCai ?? 0);
+            const appliedFx = (sp && sp.lcStatus === 'settled' && Number(sp.actualRepaymentFx) > 0)
+              ? Number(sp.actualRepaymentFx)
+              : getEstimatedRepaymentFx();
+            const provCost = costUsdBf > 0 ? (((costUsdBf * (1 + lcFeePct / 100) * appliedFx) / BF_TO_CAI_EXACT) + miscTwd) : 0;
+
+            if (orderStatus === 'shipped' && sp) {
+              sp.stockCai = Math.max(0, Math.round((sp.stockCai - al.cai) * 10) / 10);
+            }
+
+            return {
+              speciesId: al.speciesId,
+              batchLabel: sp ? sp.name : al.batchLabel,
+              quotedCai: al.cai,
+              cai: al.cai,
+              returnedCai: 0,
+              costUsdBf,
+              lcFeePct,
+              miscTwdPerCai: miscTwd,
+              provisionalFxUsed: appliedFx,
+              provisionalCostPerCai: Number(provCost.toFixed(2))
+            };
+          });
+        } else if (orderStatus === 'shipped' && item.speciesId) {
+          const sp = state.species.find(s => s.id === item.speciesId);
+          if (sp) {
+            sp.stockCai = Math.max(0, Math.round((sp.stockCai - item.cai) * 10) / 10);
+          }
+        }
+
+        return {
+          speciesId: item.speciesId || '',
+          species: item.species,
+          spec: item.spec,
+          quotedCai: item.cai,
+          cai: item.cai,
+          price: item.price,
+          allocations: snapshotAllocations,
+          costUsdBf: item.costUsdBf || 0,
+          lcFeePct: cInfo.lcFeePct,
+          miscTwdPerCai: cInfo.miscTwd,
+          provisionalFxUsed: cInfo.appliedFx,
+          provisionalCostPerCai: Number(cInfo.costPerCai.toFixed(2))
+        };
+      });
+
+      const newOrder = {
+        id: 'ord-' + Date.now(),
+        status: orderStatus,
+        client,
+        contact,
+        date,
+        shipDate: orderStatus === 'shipped' ? date : null,
+        shipNote: orderStatus === 'shipped' ? note : '',
+        note,
+        items: snapshotItems,
+        quotedTotalCai: Number(totalCai.toFixed(1)),
+        quotedTotalAmount: totalAmount,
+        totalCai: Number(totalCai.toFixed(1)),
+        totalAmount
+      };
+
+      state.orders.unshift(newOrder);
+      saveState();
+
+      quoteItems = [];
+      document.getElementById('q-client').value = '';
+      document.getElementById('q-contact').value = '';
+      document.getElementById('q-note').value = '';
+
+      renderQuoteItems();
+      updateLowStockIndicators();
+      updatePendingOrderIndicators();
+      populateClientSuggestions();
+      renderInventory();
+      renderClientHistory();
+
+      if (orderStatus === 'pending') {
+        showToast(`已建立「${client}」待出貨預訂訂單（已計入預訂保留量，未扣實體庫存）`, 'success');
+      } else {
+        showToast(`已確認直接出貨並扣除實體庫存！`, 'success');
+      }
+      switchTab('clients');
+    }
+
+    // Evaluates each order's provisional vs. realized profit by checking linked species L/C settlement status
+    function evaluateOrderProfit(order) {
+      let totalRevenue = order.totalAmount || 0;
+      let provisionalTotalCost = 0;
+      let currentTotalCost = 0;
+      let hasCostBasis = false;
+      let settledItemCount = 0;
+      let totalTrackableItems = 0;
+
+      const evaluatedItems = order.items.map(it => {
+        const subRev = Math.round(it.cai * it.price);
+
+        // Multi-batch cross-container evaluation
+        if (Array.isArray(it.allocations) && it.allocations.length > 0) {
+          let itemHasCost = false;
+          let itemAllSettled = true;
+          let itemProvCost = 0;
+          let itemCurrCost = 0;
+
+          const evalAllocs = it.allocations.map(al => {
+            const sp = al.speciesId ? state.species.find(s => s.id === al.speciesId) : null;
+            const costUsdBf = sp ? (sp.costMbf / 1000) : (al.costUsdBf || 0);
+            const lcFeePct = sp ? (sp.lcFeePct ?? 0) : (al.lcFeePct ?? 0);
+            const miscTwd = sp ? (sp.miscTwdPerCai ?? 0) : (al.miscTwdPerCai ?? 0);
+            if (costUsdBf <= 0) return { ...al, hasCost: false };
+
+            itemHasCost = true;
+            hasCostBasis = true;
+            totalTrackableItems++;
+
+            const provFx = al.provisionalFxUsed || getEstimatedRepaymentFx();
+            const provCostPerCai = al.provisionalCostPerCai || (((costUsdBf * (1 + lcFeePct / 100) * provFx) / BF_TO_CAI_EXACT) + miscTwd);
+            itemProvCost += provCostPerCai * al.cai;
+
+            let isSettled = false;
+            let currCostPerCai = provCostPerCai;
+            let appliedFx = provFx;
+
+            if (sp && sp.lcStatus === 'settled' && Number(sp.actualRepaymentFx) > 0) {
+              isSettled = true;
+              settledItemCount++;
+              appliedFx = Number(sp.actualRepaymentFx);
+              currCostPerCai = (((costUsdBf * (1 + lcFeePct / 100) * appliedFx) / BF_TO_CAI_EXACT) + miscTwd);
+            } else {
+              itemAllSettled = false;
+            }
+
+            itemCurrCost += currCostPerCai * al.cai;
+            return { ...al, batchLabel: sp ? sp.name : al.batchLabel, hasCost: true, isSettled, appliedFx, currCostPerCai };
+          });
+
+          provisionalTotalCost += itemProvCost;
+          currentTotalCost += itemCurrCost;
+
+          return {
+            ...it,
+            subRev,
+            hasCost: itemHasCost,
+            isSettled: itemHasCost && itemAllSettled,
+            isSplit: evalAllocs.length > 1,
+            evalAllocs
+          };
+        }
+
+        // Single-batch item evaluation
+        const sp = it.speciesId ? state.species.find(s => s.id === it.speciesId) : null;
+        const costUsdBf = sp ? (sp.costMbf / 1000) : (it.costUsdBf || 0);
+        const lcFeePct = sp ? (sp.lcFeePct ?? 0) : (it.lcFeePct ?? 0);
+        const miscTwd = sp ? (sp.miscTwdPerCai ?? 0) : (it.miscTwdPerCai ?? 0);
+
+        if (costUsdBf <= 0) {
+          return { ...it, subRev, hasCost: false, isSplit: false };
+        }
+
+        hasCostBasis = true;
+        totalTrackableItems++;
+
+        const provCostPerCai = it.provisionalCostPerCai || (((costUsdBf * (1 + lcFeePct / 100) * (it.provisionalFxUsed || getEstimatedRepaymentFx())) / BF_TO_CAI_EXACT) + miscTwd);
+        provisionalTotalCost += provCostPerCai * it.cai;
+
+        let isSettled = false;
+        let currentCostPerCai = provCostPerCai;
+        let appliedFx = it.provisionalFxUsed || getEstimatedRepaymentFx();
+
+        if (sp && sp.lcStatus === 'settled' && Number(sp.actualRepaymentFx) > 0) {
+          isSettled = true;
+          settledItemCount++;
+          appliedFx = Number(sp.actualRepaymentFx);
+          currentCostPerCai = (((costUsdBf * (1 + lcFeePct / 100) * appliedFx) / BF_TO_CAI_EXACT) + miscTwd);
+        }
+
+        currentTotalCost += currentCostPerCai * it.cai;
+
+        return {
+          ...it,
+          subRev,
+          hasCost: true,
+          isSettled,
+          isSplit: false,
+          appliedFx,
+          provCostPerCai,
+          currentCostPerCai
+        };
+      });
+
+      const isFullySettled = hasCostBasis && totalTrackableItems > 0 && settledItemCount === totalTrackableItems;
+      const isPartiallySettled = hasCostBasis && settledItemCount > 0 && settledItemCount < totalTrackableItems;
+
+      const provProfit = Math.round(totalRevenue - provisionalTotalCost);
+      const currProfit = Math.round(totalRevenue - currentTotalCost);
+      const currMarginPct = totalRevenue > 0 ? ((currProfit / totalRevenue) * 100).toFixed(1) : '0.0';
+      const fxVarianceTwd = currProfit - provProfit;
+
+      return {
+        hasCostBasis,
+        isFullySettled,
+        isPartiallySettled,
+        provProfit,
+        currProfit,
+        currMarginPct,
+        fxVarianceTwd,
+        evaluatedItems
+      };
+    }
+
+    function renderClientHistory() {
+      updatePendingOrderIndicators();
+      const search = (document.getElementById('client-search').value || '').toLowerCase();
+      const filter = document.getElementById('client-profit-filter').value;
+      const container = document.getElementById('client-cycles-list');
+
+      // Group orders by client name
+      const clientMap = {};
+      state.orders.forEach(ord => {
+        if (!clientMap[ord.client]) {
+          clientMap[ord.client] = [];
+        }
+        clientMap[ord.client].push(ord);
+      });
+
+      const clientNames = Object.keys(clientMap);
+      if (clientNames.length === 0) {
+        container.innerHTML = `<p class="text-center text-muted text-sm" style="padding:20px 0;">尚無任何歷史報價與成交紀錄。</p>`;
+        return;
+      }
+
+      const todayMs = new Date().setHours(0, 0, 0, 0);
+      let renderedAny = false;
+
+      const htmlBlocks = clientNames.map(clientName => {
+        const allClientOrders = clientMap[clientName].slice().sort((a, b) => new Date(b.date) - new Date(a.date));
+
+        // Filter orders inside this client
+        const visibleOrders = allClientOrders.filter(o => {
+          const matchText = clientName.toLowerCase().includes(search) ||
+                            o.items.some(it => it.species.toLowerCase().includes(search) || it.spec.toLowerCase().includes(search));
+          if (!matchText) return false;
+          if (filter === 'pending' && o.status !== 'pending') return false;
+          if (filter === 'shipped' && o.status !== 'shipped') return false;
+          const ev = evaluateOrderProfit(o);
+          if (filter === 'provisional' && ev.isFullySettled) return false;
+          if (filter === 'settled' && !ev.isFullySettled) return false;
+          return true;
+        });
+
+        if (visibleOrders.length === 0) return '';
+        renderedAny = true;
+
+        // Purchase cycle stats based on shipped orders
+        const shippedOrders = allClientOrders.filter(o => o.status === 'shipped');
+        let avgCycleDays = null;
+        if (shippedOrders.length >= 2) {
+          const sortedAsc = shippedOrders.slice().sort((a, b) => new Date(a.date) - new Date(b.date));
+          let diffSum = 0;
+          for (let i = 1; i < sortedAsc.length; i++) {
+            diffSum += Math.max(1, Math.round((new Date(sortedAsc[i].date) - new Date(sortedAsc[i - 1].date)) / 86400000));
+          }
+          avgCycleDays = Math.round(diffSum / (sortedAsc.length - 1));
+        }
+
+        const latestDate = allClientOrders[0].date;
+        const daysSinceLast = Math.max(0, Math.round((todayMs - new Date(latestDate + 'T00:00:00').getTime()) / 86400000));
+        const dueForReorder = avgCycleDays !== null && daysSinceLast >= avgCycleDays;
+        const clientTotalSpent = shippedOrders.reduce((acc, o) => acc + (o.totalAmount || 0), 0);
+
+        return `
+          <div class="species-card" style="margin-bottom:14px;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:8px;">
+              <div>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <strong class="text-base">${clientName}</strong>
+                  ${dueForReorder ? '<span class="badge badge-red">🔔 已達回購週期</span>' : ''}
+                </div>
+                <div class="text-xs text-sub" style="margin-top:3px;">
+                  平均購買週期：<strong>${avgCycleDays !== null ? `每 ${avgCycleDays} 天` : '單次採購'}</strong> ｜ 距上次下單：<strong>${daysSinceLast} 天</strong> ｜ 累計實出金額：<strong class="mono">NT$ ${clientTotalSpent.toLocaleString()}</strong>
+                </div>
+              </div>
+              <button class="btn btn-gold btn-sm" onclick="quickRequoteClient('${clientName.replace(/'/g, "\\'")}')">再次報價</button>
+            </div>
+
+            ${visibleOrders.map(o => {
+              const isPending = o.status === 'pending';
+              const ev = evaluateOrderProfit(o);
+              const qCai = Number(o.quotedTotalCai ?? o.totalCai);
+              const qAmt = Number(o.quotedTotalAmount ?? o.totalAmount);
+              const retCai = Number(o.returnedTotalCai || 0);
+              const diffCai = Number((o.totalCai - qCai).toFixed(1));
+
+              let profitBadgeHtml = '';
+              if (ev.hasCostBasis) {
+                const statusLabel = ev.isFullySettled ? '✅ L/C已還款真實毛利' : (ev.isPartiallySettled ? '⏳ 部分L/C已結算毛利' : '⏳ L/C暫估毛利');
+                const varHtml = (ev.isFullySettled || ev.isPartiallySettled) && ev.fxVarianceTwd !== 0
+                  ? ` (匯差損益 ${ev.fxVarianceTwd >= 0 ? '+' : ''}NT$ ${ev.fxVarianceTwd.toLocaleString()})`
+                  : '';
+                profitBadgeHtml = `
+                  <div style="margin-top:6px; padding-top:6px; border-top:1px dashed var(--border-color); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
+                    <span class="badge ${ev.isFullySettled ? 'badge-green' : 'badge-gold'}">${statusLabel}</span>
+                    <span class="mono text-xs font-bold ${ev.currProfit >= 0 ? 'text-green' : 'text-red'}">
+                      NT$ ${ev.currProfit.toLocaleString()} (${ev.currMarginPct}%)${varHtml}
+                    </span>
+                  </div>
+                `;
+              }
+
+              return `
+                <div style="background:var(--bg-subtle); border:1px solid ${isPending ? 'var(--gold-accent)' : 'var(--border-color)'}; border-radius:10px; padding:10px 12px; margin-top:8px;">
+                  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                      ${isPending
+                        ? '<span class="badge badge-gold">📦 待出貨預訂</span>'
+                        : '<span class="badge badge-green">🚚 已實際出貨</span>'}
+                      ${retCai > 0 ? `<span class="badge badge-red">↩️ 退貨折讓 -${retCai}才</span>` : ''}
+                      <span class="text-xs text-sub mono">報價日 ${o.date}${!isPending && o.shipDate ? ` ｜ 出貨日 ${o.shipDate}` : ''}</span>
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                      ${isPending
+                        ? `<button class="btn btn-green btn-sm" onclick="openShipVerifyModal('${o.id}')">🚚 實際出貨核銷</button>`
+                        : `<button class="btn btn-outline btn-sm" onclick="openShipStatementModal('${o.id}')">📄 實出對帳單</button>
+                           <button class="btn btn-subtle btn-sm text-red" onclick="openReturnAdjustModal('${o.id}')">↩️ 退貨 / 修正</button>`}
+                    </div>
+                  </div>
+
+                  <div style="display:flex; justify-content:space-between; align-items:center; font-size:13px; margin-bottom:6px; background:#fff; padding:6px 8px; border-radius:6px; border:1px solid var(--border-color);">
+                    <span>
+                      ${isPending
+                        ? `預訂總計：<strong class="mono">${qCai.toFixed(1)} 才</strong>`
+                        : `原報價 <span class="mono">${qCai.toFixed(1)}才</span> → <strong>${retCai > 0 ? '退貨後淨實出' : '實出'} <span class="mono">${o.totalCai.toFixed(1)} 才</span></strong> (${diffCai >= 0 ? '+' : ''}${diffCai}才)`}
+                    </span>
+                    <strong class="mono text-wood">NT$ ${o.totalAmount.toLocaleString()}</strong>
+                  </div>
+
+                  ${ev.evaluatedItems.map(it => {
+                    const itemQCai = Number(it.quotedCai ?? it.cai);
+                    const itemRetCai = Number(it.returnedCai || 0);
+                    const itemGrossShippedCai = Number((it.cai + itemRetCai).toFixed(1));
+                    const itemDiff = Number((it.cai - itemQCai).toFixed(1));
+                    const allocDetailsHtml = (it.isSplit && Array.isArray(it.evalAllocs))
+                      ? `<div class="text-xs text-muted" style="padding-left:14px; margin-top:2px;">
+                          ${it.evalAllocs.map(al => `↳ ${al.batchLabel}：<strong>${al.cai} 才</strong> (${al.hasCost ? (al.isSettled ? `實付${al.appliedFx}` : `暫估${al.appliedFx}`) : '無成本'})`).join('<br>')}
+                         </div>`
+                      : '';
+                    return `
+                      <div class="text-sub" style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:4px;">
+                        <div>
+                          <span>• ${it.species} (${it.spec}) ${it.isSplit ? '<span class="badge badge-gold" style="padding:1px 5px; font-size:10px;">跨櫃拆批</span>' : ''}</span><br>
+                          <span class="mono text-xs" style="padding-left:10px;">
+                            ${isPending
+                              ? `預訂 ${itemQCai} 才 × $${it.price}`
+                              : (itemRetCai > 0
+                                ? `報價 ${itemQCai} → 初出 ${itemGrossShippedCai} → <strong class="text-red">退回 -${itemRetCai}</strong> → <strong>淨實出 ${it.cai} 才</strong> × $${it.price}`
+                                : `報價 ${itemQCai} 才 → <strong>實出 ${it.cai} 才</strong> (${itemDiff >= 0 ? '+' : ''}${itemDiff} 才) × $${it.price}`)}
+                          </span>
+                          ${allocDetailsHtml}
+                        </div>
+                        ${(!it.isSplit && it.hasCost) ? `<span class="mono text-xs ${it.isSettled ? 'text-green' : 'text-muted'}">${it.isSettled ? `實付匯率${it.appliedFx}` : `暫估匯率${it.appliedFx}`}</span>` : ''}
+                      </div>
+                    `;
+                  }).join('')}
+
+                  ${o.returnReason ? `<div class="text-xs text-red" style="margin-top:4px;">↩️ 退貨備註 (${o.returnDate || ''})：${o.returnReason}</div>` : ''}
+
+                  ${profitBadgeHtml}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `;
+      }).join('');
+
+      container.innerHTML = renderedAny
+        ? htmlBlocks
+        : `<p class="text-center text-muted text-sm" style="padding:20px 0;">查無符合篩選條件的廠商或訂單紀錄。</p>`;
+    }
+
+    // ========================================================================
+    // ACTUAL SHIPMENT VERIFICATION & RECONCILIATION MODALS
+    // ========================================================================
+    function openShipVerifyModal(orderId) {
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      document.getElementById('sv-order-id').value = ord.id;
+      document.getElementById('sv-ship-date').value = new Date().toISOString().slice(0, 10);
+      document.getElementById('sv-ship-note').value = ord.note || '';
+
+      document.getElementById('sv-order-header').innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong class="text-base">${ord.client}</strong>
+          <span class="text-xs text-muted">報價單日期：${ord.date}</span>
+        </div>
+        <div class="text-xs text-sub" style="margin-top:3px;">
+          原報價總計：<strong class="mono">${Number(ord.quotedTotalCai ?? ord.totalCai).toFixed(1)} 才</strong> ｜ 原報價金額：<strong class="mono">NT$ ${Number(ord.quotedTotalAmount ?? ord.totalAmount).toLocaleString()}</strong>
+        </div>
+      `;
+
+      document.getElementById('sv-items-list').innerHTML = ord.items.map((it, idx) => {
+        const qCai = Number(it.quotedCai ?? it.cai);
+
+        // If item has multi-batch allocations, render per-batch tally inputs
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          return `
+            <div class="quote-item-card" style="margin-bottom:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:6px;">
+                <div>
+                  <strong>${idx + 1}. ${it.species}</strong> <span class="badge badge-gold">跨櫃拆批</span>
+                  <div class="text-xs text-sub">${it.spec} ｜ 單價 NT$ ${it.price}/才</div>
+                </div>
+                <span class="badge badge-wood mono">原報價 ${qCai} 才</span>
+              </div>
+              <div style="background:#fff; border:1px solid var(--border-color); border-radius:8px; padding:8px;">
+                ${it.allocations.map((al, aIdx) => {
+                  const sp = al.speciesId ? state.species.find(s => s.id === al.speciesId) : null;
+                  const batchName = sp ? sp.name : al.batchLabel;
+                  const alQCai = Number(al.quotedCai ?? al.cai);
+                  return `
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; ${aIdx > 0 ? 'margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color);' : ''}">
+                      <div>
+                        <div class="text-xs font-bold text-wood">${batchName}</div>
+                        <div class="text-xs text-muted">預訂 ${alQCai} 才 ${sp ? `｜實體庫存 ${sp.stockCai.toLocaleString()} 才` : ''}</div>
+                      </div>
+                      <div style="display:flex; align-items:center; gap:5px;">
+                        <input type="number" id="sv-alloc-cai-${idx}-${aIdx}" value="${alQCai}" step="0.1"
+                          style="width:105px; padding:5px 8px; font-weight:700; border-color:var(--forest-green);"
+                          oninput="updateShipVerifySummary()" />
+                        <span class="text-xs font-bold">才</span>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `;
+        }
+
+        const sp = it.speciesId ? state.species.find(s => s.id === it.speciesId) : null;
+        return `
+          <div class="quote-item-card" style="margin-bottom:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px;">
+              <div>
+                <strong>${idx + 1}. ${it.species}</strong>
+                <div class="text-xs text-sub">${it.spec} ｜ 單價 NT$ ${it.price}/才</div>
+                ${sp ? `<div class="text-xs text-muted">目前倉庫實體庫存：<strong class="mono">${sp.stockCai.toLocaleString()} 才</strong></div>` : ''}
+              </div>
+              <span class="badge badge-wood mono">原報價 ${qCai} 才</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color); gap:8px;">
+              <label style="margin:0; font-size:13px; color:var(--wood-dark);">實際檢尺出貨才數：</label>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <input type="number" id="sv-actual-cai-${idx}" value="${qCai}" step="0.1" style="width:120px; padding:6px 10px; font-weight:700; border-color:var(--forest-green);"
+                  oninput="updateShipVerifySummary()" />
+                <span class="text-xs font-bold">才</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      updateShipVerifySummary();
+      openModal('modal-ship-verify');
+    }
+
+    function updateShipVerifySummary() {
+      const orderId = document.getElementById('sv-order-id').value;
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      let quotedTotalCai = 0;
+      let quotedTotalAmt = 0;
+      let actualTotalCai = 0;
+      let actualTotalAmt = 0;
+
+      ord.items.forEach((it, idx) => {
+        const qCai = Number(it.quotedCai ?? it.cai);
+        let aCai = 0;
+
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          it.allocations.forEach((al, aIdx) => {
+            const el = document.getElementById(`sv-alloc-cai-${idx}-${aIdx}`);
+            aCai += el ? (parseFloat(el.value) || 0) : Number(al.quotedCai ?? al.cai);
+          });
+        } else {
+          const inputEl = document.getElementById(`sv-actual-cai-${idx}`);
+          aCai = inputEl ? (parseFloat(inputEl.value) || 0) : qCai;
+        }
+
+        quotedTotalCai += qCai;
+        quotedTotalAmt += Math.round(qCai * it.price);
+        actualTotalCai += aCai;
+        actualTotalAmt += Math.round(aCai * it.price);
+      });
+
+      const diffCai = Number((actualTotalCai - quotedTotalCai).toFixed(1));
+      const diffAmt = actualTotalAmt - quotedTotalAmt;
+
+      document.getElementById('sv-diff-summary').innerHTML = `
+        <div class="result-grid">
+          <div class="result-item">
+            <label>原報價 vs. 實際出貨才數</label>
+            <div class="val mono" style="font-size:16px;">${quotedTotalCai.toFixed(1)} → ${actualTotalCai.toFixed(1)} 才</div>
+            <div class="text-xs" style="color:#ffd584;">才數差異：${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才</div>
+          </div>
+          <div class="result-item">
+            <label>實際應收請款金額 (未稅)</label>
+            <div class="val mono" style="font-size:17px;">NT$ ${actualTotalAmt.toLocaleString()}</div>
+            <div class="text-xs" style="color:#ffd584;">較原報價 ${diffAmt >= 0 ? '+' : ''}NT$ ${diffAmt.toLocaleString()}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function submitShipmentVerification() {
+      const orderId = document.getElementById('sv-order-id').value;
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      const shipDate = document.getElementById('sv-ship-date').value || new Date().toISOString().slice(0, 10);
+      const shipNote = document.getElementById('sv-ship-note').value.trim();
+
+      let actualTotalCai = 0;
+      let actualTotalAmt = 0;
+
+      for (let idx = 0; idx < ord.items.length; idx++) {
+        const it = ord.items[idx];
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          let sumAlloc = 0;
+          for (let aIdx = 0; aIdx < it.allocations.length; aIdx++) {
+            const val = parseFloat(document.getElementById(`sv-alloc-cai-${idx}-${aIdx}`).value);
+            if (isNaN(val) || val < 0) {
+              showToast(`第 ${idx + 1} 項分櫃才數不可為負數`, 'error');
+              return;
+            }
+            sumAlloc += val;
+          }
+          if (sumAlloc <= 0) {
+            showToast(`第 ${idx + 1} 項各櫃實出總才數必須大於 0`, 'error');
+            return;
+          }
+        } else {
+          const inputEl = document.getElementById(`sv-actual-cai-${idx}`);
+          const aCai = parseFloat(inputEl.value);
+          if (isNaN(aCai) || aCai <= 0) {
+            showToast(`第 ${idx + 1} 項實際出貨才數必須大於 0`, 'error');
+            return;
+          }
+        }
+      }
+
+      ord.items.forEach((it, idx) => {
+        if (typeof it.quotedCai !== 'number') {
+          it.quotedCai = it.cai;
+        }
+
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          let itemActualSum = 0;
+          it.allocations.forEach((al, aIdx) => {
+            const aVal = Number(parseFloat(document.getElementById(`sv-alloc-cai-${idx}-${aIdx}`).value).toFixed(1));
+            if (typeof al.quotedCai !== 'number') al.quotedCai = al.cai;
+            al.cai = aVal;
+            itemActualSum += aVal;
+
+            if (al.speciesId && aVal > 0) {
+              const sp = state.species.find(s => s.id === al.speciesId);
+              if (sp) {
+                sp.stockCai = Math.max(0, Math.round((sp.stockCai - aVal) * 10) / 10);
+              }
+            }
+          });
+          it.cai = Number(itemActualSum.toFixed(1));
+        } else {
+          const aCai = Number(parseFloat(document.getElementById(`sv-actual-cai-${idx}`).value).toFixed(1));
+          it.cai = aCai;
+          if (Array.isArray(it.allocations) && it.allocations.length === 1) {
+            it.allocations[0].cai = aCai;
+          }
+          if (it.speciesId) {
+            const sp = state.species.find(s => s.id === it.speciesId);
+            if (sp) {
+              sp.stockCai = Math.max(0, Math.round((sp.stockCai - aCai) * 10) / 10);
+            }
+          }
+        }
+
+        actualTotalCai += it.cai;
+        actualTotalAmt += Math.round(it.cai * it.price);
+      });
+
+      if (typeof ord.quotedTotalCai !== 'number') ord.quotedTotalCai = ord.totalCai;
+      if (typeof ord.quotedTotalAmount !== 'number') ord.quotedTotalAmount = ord.totalAmount;
+
+      ord.status = 'shipped';
+      ord.shipDate = shipDate;
+      ord.shipNote = shipNote;
+      ord.totalCai = Number(actualTotalCai.toFixed(1));
+      ord.totalAmount = actualTotalAmt;
+
+      saveState();
+      updateLowStockIndicators();
+      updatePendingOrderIndicators();
+      renderInventory();
+      renderClientHistory();
+      closeModal('modal-ship-verify');
+      showToast(`已完成實際出貨核銷，並依實出 ${ord.totalCai} 才扣除實體庫存！`, 'success');
+      openShipStatementModal(ord.id);
+    }
+
+    function openShipStatementModal(orderId) {
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+      activeStatementOrderId = ord.id;
+
+      const qTotalCai = Number(ord.quotedTotalCai ?? ord.totalCai);
+      const qTotalAmt = Number(ord.quotedTotalAmount ?? ord.totalAmount);
+      const retTotalCai = Number(ord.returnedTotalCai || 0);
+      const retTotalAmt = Number(ord.returnedTotalAmount || 0);
+      const grossShippedCai = Number((ord.totalCai + retTotalCai).toFixed(1));
+      const diffCai = Number((ord.totalCai - qTotalCai).toFixed(1));
+      const diffAmt = ord.totalAmount - qTotalAmt;
+
+      const rowsHtml = ord.items.map((it, i) => {
+        const qCai = Number(it.quotedCai ?? it.cai);
+        const retCai = Number(it.returnedCai || 0);
+        const grossCai = Number((it.cai + retCai).toFixed(1));
+        const itemDiff = Number((it.cai - qCai).toFixed(1));
+        const subActual = Math.round(it.cai * it.price);
+        return `
+          <tr>
+            <td><strong>${i + 1}. ${it.species}</strong><br><span class="text-xs text-sub">${it.spec}</span></td>
+            <td class="text-right mono text-muted">${qCai.toFixed(1)}</td>
+            <td class="text-right mono font-bold">
+              ${retCai > 0
+                ? `<span class="text-muted">${grossCai.toFixed(1)}</span><br><span class="text-xs text-red">退 -${retCai.toFixed(1)}</span><br>淨 ${it.cai.toFixed(1)}`
+                : `${it.cai.toFixed(1)}<br><span class="text-xs ${itemDiff >= 0 ? 'text-green' : 'text-red'}">(${itemDiff >= 0 ? '+' : ''}${itemDiff})</span>`}
+            </td>
+            <td class="text-right mono">$${it.price}</td>
+            <td class="text-right mono font-bold">$${subActual.toLocaleString()}</td>
+          </tr>
+        `;
+      }).join('');
+
+      document.getElementById('ship-statement-paper').innerHTML = `
+        <div style="text-align:center; border-bottom:2px solid var(--wood-dark); padding-bottom:10px; margin-bottom:12px;">
+          <div style="font-size:18px; font-weight:700; color:var(--wood-dark);">森匯國際木業有限公司</div>
+          <div class="text-xs text-sub">實際出貨檢尺對帳單 DELIVERY & TALLY STATEMENT</div>
+        </div>
+        <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:10px; gap:8px;">
+          <div>
+            <div><strong>客戶名稱：</strong>${ord.client}</div>
+            ${ord.contact ? `<div><strong>聯絡資訊：</strong>${ord.contact}</div>` : ''}
+          </div>
+          <div class="text-right">
+            <div><strong>原報價日：</strong>${ord.date}</div>
+            <div><strong>實際出貨日：</strong>${ord.shipDate || ord.date}</div>
+            ${ord.returnDate ? `<div class="text-red"><strong>退貨修正日：</strong>${ord.returnDate}</div>` : ''}
+          </div>
+        </div>
+        <table class="quote-table">
+          <thead>
+            <tr>
+              <th>品名 / 規格</th>
+              <th class="text-right">原報價</th>
+              <th class="text-right">淨實出才數</th>
+              <th class="text-right">單價</th>
+              <th class="text-right">淨實出小計</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+        <div style="text-align:right; margin-top:10px; padding-top:8px; border-top:1.5px solid var(--wood-dark);">
+          <div class="text-xs text-sub">原報價總計：${qTotalCai.toFixed(1)} 才（NT$ ${qTotalAmt.toLocaleString()}）</div>
+          ${retTotalCai > 0 ? `
+            <div class="text-xs text-sub" style="margin-top:2px;">初出檢尺總才數：${grossShippedCai.toFixed(1)} 才</div>
+            <div class="text-xs text-red font-semibold" style="margin-top:2px;">↩️ 退貨扣減折讓：-${retTotalCai.toFixed(1)} 才（-NT$ ${retTotalAmt.toLocaleString()}）</div>
+          ` : ''}
+          <div class="text-sm" style="margin-top:2px;">${retTotalCai > 0 ? '退貨後淨實出總才數' : '實際檢尺出貨總才數'}：<strong class="mono">${ord.totalCai.toFixed(1)} 才</strong>（較原報價 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）</div>
+          <div class="text-lg font-bold text-wood" style="margin-top:4px;">實際應收總金額 (未稅)：<span class="mono">NT$ ${ord.totalAmount.toLocaleString()}</span></div>
+          <div class="text-xs text-sub">較原報價金額增減：${diffAmt >= 0 ? '+' : ''}NT$ ${diffAmt.toLocaleString()}</div>
+        </div>
+        ${ord.returnReason ? `<div class="text-xs text-red" style="margin-top:8px; background:var(--danger-bg); padding:8px; border-radius:6px;"><strong>↩️ 退貨折讓說明：</strong>${ord.returnReason}</div>` : ''}
+        ${ord.shipNote ? `<div class="text-xs text-sub" style="margin-top:8px; background:var(--bg-subtle); padding:8px; border-radius:6px;"><strong>出貨備註：</strong>${ord.shipNote}</div>` : ''}
+      `;
+
+      openModal('modal-ship-statement');
+    }
+
+    function copyShipStatementText() {
+      const ord = state.orders.find(o => o.id === activeStatementOrderId);
+      if (!ord) return;
+
+      const qTotalCai = Number(ord.quotedTotalCai ?? ord.totalCai);
+      const qTotalAmt = Number(ord.quotedTotalAmount ?? ord.totalAmount);
+      const retTotalCai = Number(ord.returnedTotalCai || 0);
+      const retTotalAmt = Number(ord.returnedTotalAmount || 0);
+      const diffCai = Number((ord.totalCai - qTotalCai).toFixed(1));
+      const diffAmt = ord.totalAmount - qTotalAmt;
+
+      const lines = ord.items.map((it, idx) => {
+        const qCai = Number(it.quotedCai ?? it.cai);
+        const retCai = Number(it.returnedCai || 0);
+        const grossCai = Number((it.cai + retCai).toFixed(1));
+        const itemDiff = Number((it.cai - qCai).toFixed(1));
+        const sub = Math.round(it.cai * it.price);
+        if (retCai > 0) {
+          return `${idx + 1}. ${it.species} (${it.spec})\n   報價 ${qCai}才 → 初出 ${grossCai}才 → 退貨 -${retCai}才 → 淨實出 ${it.cai}才 × $${it.price} = $${sub.toLocaleString()}`;
+        }
+        return `${idx + 1}. ${it.species} (${it.spec})\n   報價 ${qCai}才 → 實出 ${it.cai}才 (${itemDiff >= 0 ? '+' : ''}${itemDiff}才) × $${it.price} = $${sub.toLocaleString()}`;
+      });
+
+      const text = [
+        `【森匯木業｜實際出貨檢尺對帳單】`,
+        `客戶：${ord.client}`,
+        `原報價日：${ord.date} ｜ 實際出貨日：${ord.shipDate || ord.date}`,
+        ord.returnDate ? `退貨修正日：${ord.returnDate}` : '',
+        `------------------------`,
+        ...lines,
+        `------------------------`,
+        `原報價合計：${qTotalCai.toFixed(1)} 才 ($${qTotalAmt.toLocaleString()})`,
+        retTotalCai > 0 ? `退貨折讓扣減：-${retTotalCai.toFixed(1)} 才 (-$${retTotalAmt.toLocaleString()})` : '',
+        `淨實出合計：${ord.totalCai.toFixed(1)} 才（較報價 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）`,
+        `實際應收總額：NT$ ${ord.totalAmount.toLocaleString()} (較報價 ${diffAmt >= 0 ? '+' : ''}$${diffAmt.toLocaleString()})`,
+        ord.returnReason ? `退貨說明：${ord.returnReason}` : '',
+        ord.shipNote ? `出貨備註：${ord.shipNote}` : ''
+      ].filter(Boolean).join('\n');
+
+      copyStringToClipboard(text, '實際出貨對帳單文字已複製！可直接傳送 LINE 請款');
+    }
+
+    // ========================================================================
+    // RETURN / QUANTITY ADJUSTMENT FUNCTIONS (退貨回補庫存與重算帳款)
+    // ========================================================================
+    function openReturnAdjustModal(orderId) {
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      document.getElementById('ra-order-id').value = ord.id;
+      document.getElementById('ra-date').value = ord.returnDate || new Date().toISOString().slice(0, 10);
+      document.getElementById('ra-reason').value = ord.returnReason || '';
+
+      const grossCai = Number((ord.totalCai + (ord.returnedTotalCai || 0)).toFixed(1));
+      const grossAmt = ord.totalAmount + (ord.returnedTotalAmount || 0);
+
+      document.getElementById('ra-order-header').innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong class="text-base">${ord.client}</strong>
+          <span class="text-xs text-muted">出貨日：${ord.shipDate || ord.date}</span>
+        </div>
+        <div class="text-xs text-sub" style="margin-top:3px;">
+          原始實出總計：<strong class="mono">${grossCai.toFixed(1)} 才</strong> ｜ 原始實出金額：<strong class="mono">NT$ ${grossAmt.toLocaleString()}</strong>
+        </div>
+      `;
+
+      document.getElementById('ra-items-list').innerHTML = ord.items.map((it, idx) => {
+        // Multi-batch return adjustment inputs
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          const prevRetTotal = Number(it.returnedCai || 0);
+          const grossItemTotal = Number((it.cai + prevRetTotal).toFixed(1));
+          return `
+            <div class="quote-item-card" style="margin-bottom:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:6px;">
+                <div>
+                  <strong>${idx + 1}. ${it.species}</strong> <span class="badge badge-gold">跨櫃拆批</span>
+                  <div class="text-xs text-sub">${it.spec} ｜ 單價 NT$ ${it.price}/才</div>
+                </div>
+                <span class="badge badge-wood mono">初出 ${grossItemTotal} 才</span>
+              </div>
+              <div style="background:#fff; border:1px solid var(--border-color); border-radius:8px; padding:8px;">
+                ${it.allocations.map((al, aIdx) => {
+                  const sp = al.speciesId ? state.species.find(s => s.id === al.speciesId) : null;
+                  const batchName = sp ? sp.name : al.batchLabel;
+                  const prevAlRet = Number(al.returnedCai || 0);
+                  const grossAlCai = Number((al.cai + prevAlRet).toFixed(1));
+                  return `
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; ${aIdx > 0 ? 'margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color);' : ''}">
+                      <div>
+                        <div class="text-xs font-bold text-wood">${batchName}</div>
+                        <div class="text-xs text-muted">初出 ${grossAlCai} 才 ${sp ? `｜實體庫存 ${sp.stockCai.toLocaleString()} 才` : ''}</div>
+                      </div>
+                      <div style="display:flex; align-items:center; gap:5px;">
+                        <input type="number" id="ra-alloc-ret-${idx}-${aIdx}" value="${prevAlRet}" min="0" max="${grossAlCai}" step="0.1"
+                          style="width:105px; padding:5px 8px; font-weight:700; border-color:var(--danger-red);"
+                          oninput="updateReturnAdjustSummary()" />
+                        <span class="text-xs font-bold">才</span>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `;
+        }
+
+        const prevRet = Number(it.returnedCai || 0);
+        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+        const sp = it.speciesId ? state.species.find(s => s.id === it.speciesId) : null;
+        return `
+          <div class="quote-item-card" style="margin-bottom:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px;">
+              <div>
+                <strong>${idx + 1}. ${it.species}</strong>
+                <div class="text-xs text-sub">${it.spec} ｜ 單價 NT$ ${it.price}/才</div>
+                ${sp ? `<div class="text-xs text-muted">目前倉庫實體庫存：<strong class="mono">${sp.stockCai.toLocaleString()} 才</strong></div>` : ''}
+              </div>
+              <span class="badge badge-wood mono">初出 ${grossItemCai} 才</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color); gap:8px;">
+              <label style="margin:0; font-size:13px; color:var(--danger-red);">累計退回才數 (上限 ${grossItemCai})：</label>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <input type="number" id="ra-ret-cai-${idx}" value="${prevRet}" min="0" max="${grossItemCai}" step="0.1"
+                  style="width:115px; padding:6px 10px; font-weight:700; border-color:var(--danger-red);"
+                  oninput="updateReturnAdjustSummary()" />
+                <span class="text-xs font-bold">才</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      updateReturnAdjustSummary();
+      openModal('modal-return-adjust');
+    }
+
+    function updateReturnAdjustSummary() {
+      const orderId = document.getElementById('ra-order-id').value;
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      let totalReturnedCai = 0;
+      let totalReturnedAmt = 0;
+      let netCai = 0;
+      let netAmt = 0;
+      let deltaStockReturn = 0;
+
+      ord.items.forEach((it, idx) => {
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          let itemRetSum = 0;
+          let itemGrossSum = 0;
+          it.allocations.forEach((al, aIdx) => {
+            const prevAlRet = Number(al.returnedCai || 0);
+            const grossAlCai = Number((al.cai + prevAlRet).toFixed(1));
+            const el = document.getElementById(`ra-alloc-ret-${idx}-${aIdx}`);
+            let retAl = el ? (parseFloat(el.value) || 0) : prevAlRet;
+            retAl = Math.max(0, Math.min(grossAlCai, retAl));
+            itemRetSum += retAl;
+            itemGrossSum += grossAlCai;
+            deltaStockReturn += (retAl - prevAlRet);
+          });
+          const remainingItemCai = Number((itemGrossSum - itemRetSum).toFixed(1));
+          totalReturnedCai += itemRetSum;
+          totalReturnedAmt += Math.round(itemRetSum * it.price);
+          netCai += remainingItemCai;
+          netAmt += Math.round(remainingItemCai * it.price);
+        } else {
+          const prevRet = Number(it.returnedCai || 0);
+          const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+          const inputEl = document.getElementById(`ra-ret-cai-${idx}`);
+          let retCai = inputEl ? (parseFloat(inputEl.value) || 0) : prevRet;
+          retCai = Math.max(0, Math.min(grossItemCai, retCai));
+
+          const remainingCai = Number((grossItemCai - retCai).toFixed(1));
+          totalReturnedCai += retCai;
+          totalReturnedAmt += Math.round(retCai * it.price);
+          netCai += remainingCai;
+          netAmt += Math.round(remainingCai * it.price);
+          deltaStockReturn += (retCai - prevRet);
+        }
+      });
+
+      const deltaSign = deltaStockReturn >= 0 ? '+' : '';
+      document.getElementById('ra-summary').innerHTML = `
+        <div class="result-grid">
+          <div class="result-item">
+            <label>累計退貨 / 本次庫存變動</label>
+            <div class="val mono" style="font-size:16px;">退 ${totalReturnedCai.toFixed(1)} 才 (-$${totalReturnedAmt.toLocaleString()})</div>
+            <div class="text-xs" style="color:#ffd584;">實體庫存將調整：${deltaSign}${deltaStockReturn.toFixed(1)} 才</div>
+          </div>
+          <div class="result-item">
+            <label>修正後淨實出與淨請款 (未稅)</label>
+            <div class="val mono" style="font-size:17px;">NT$ ${netAmt.toLocaleString()}</div>
+            <div class="text-xs" style="color:#ffd584;">修正後淨實出：${netCai.toFixed(1)} 才</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function submitReturnAdjustment() {
+      const orderId = document.getElementById('ra-order-id').value;
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      const returnDate = document.getElementById('ra-date').value || new Date().toISOString().slice(0, 10);
+      const returnReason = document.getElementById('ra-reason').value.trim();
+
+      let totalReturnedCai = 0;
+      let totalReturnedAmt = 0;
+      let netCai = 0;
+      let netAmt = 0;
+      let netDeltaRestocked = 0;
+
+      // Validate both multi-batch and single-batch inputs
+      for (let idx = 0; idx < ord.items.length; idx++) {
+        const it = ord.items[idx];
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          for (let aIdx = 0; aIdx < it.allocations.length; aIdx++) {
+            const al = it.allocations[aIdx];
+            const prevAlRet = Number(al.returnedCai || 0);
+            const grossAlCai = Number((al.cai + prevAlRet).toFixed(1));
+            const val = parseFloat(document.getElementById(`ra-alloc-ret-${idx}-${aIdx}`).value);
+            if (isNaN(val) || val < 0 || val > grossAlCai) {
+              showToast(`第 ${idx + 1} 項「${al.batchLabel}」退貨才數必須介於 0 與 ${grossAlCai} 才之間`, 'error');
+              return;
+            }
+          }
+        } else {
+          const prevRet = Number(it.returnedCai || 0);
+          const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+          const val = parseFloat(document.getElementById(`ra-ret-cai-${idx}`).value);
+          if (isNaN(val) || val < 0 || val > grossItemCai) {
+            showToast(`第 ${idx + 1} 項退貨才數必須介於 0 與 ${grossItemCai} 才之間`, 'error');
+            return;
+          }
+        }
+      }
+
+      ord.items.forEach((it, idx) => {
+        if (Array.isArray(it.allocations) && it.allocations.length > 1) {
+          let itemNewRetSum = 0;
+          let itemRemainingSum = 0;
+          it.allocations.forEach((al, aIdx) => {
+            const prevAlRet = Number(al.returnedCai || 0);
+            const grossAlCai = Number((al.cai + prevAlRet).toFixed(1));
+            const newAlRet = Number(parseFloat(document.getElementById(`ra-alloc-ret-${idx}-${aIdx}`).value).toFixed(1));
+            const deltaAlRestock = Number((newAlRet - prevAlRet).toFixed(1));
+            const remAlCai = Number((grossAlCai - newAlRet).toFixed(1));
+
+            al.returnedCai = newAlRet;
+            al.cai = remAlCai;
+            itemNewRetSum += newAlRet;
+            itemRemainingSum += remAlCai;
+            netDeltaRestocked += deltaAlRestock;
+
+            if (al.speciesId && deltaAlRestock !== 0) {
+              const sp = state.species.find(s => s.id === al.speciesId);
+              if (sp) {
+                sp.stockCai = Math.max(0, Math.round((sp.stockCai + deltaAlRestock) * 10) / 10);
+              }
+            }
+          });
+
+          it.returnedCai = Number(itemNewRetSum.toFixed(1));
+          it.cai = Number(itemRemainingSum.toFixed(1));
+          totalReturnedCai += it.returnedCai;
+          totalReturnedAmt += Math.round(it.returnedCai * it.price);
+          netCai += it.cai;
+          netAmt += Math.round(it.cai * it.price);
+        } else {
+          const prevRet = Number(it.returnedCai || 0);
+          const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+          const newRet = Number(parseFloat(document.getElementById(`ra-ret-cai-${idx}`).value).toFixed(1));
+          const deltaRestock = Number((newRet - prevRet).toFixed(1));
+          const remainingCai = Number((grossItemCai - newRet).toFixed(1));
+
+          it.returnedCai = newRet;
+          it.cai = remainingCai;
+          if (Array.isArray(it.allocations) && it.allocations.length === 1) {
+            it.allocations[0].returnedCai = newRet;
+            it.allocations[0].cai = remainingCai;
+          }
+
+          totalReturnedCai += newRet;
+          totalReturnedAmt += Math.round(newRet * it.price);
+          netCai += remainingCai;
+          netAmt += Math.round(remainingCai * it.price);
+          netDeltaRestocked += deltaRestock;
+
+          if (it.speciesId && deltaRestock !== 0) {
+            const sp = state.species.find(s => s.id === it.speciesId);
+            if (sp) {
+              sp.stockCai = Math.max(0, Math.round((sp.stockCai + deltaRestock) * 10) / 10);
+            }
+          }
+        }
+      });
+
+      ord.returnedTotalCai = Number(totalReturnedCai.toFixed(1));
+      ord.returnedTotalAmount = totalReturnedAmt;
+      ord.totalCai = Number(netCai.toFixed(1));
+      ord.totalAmount = netAmt;
+      ord.returnDate = ord.returnedTotalCai > 0 ? returnDate : null;
+      ord.returnReason = ord.returnedTotalCai > 0 ? returnReason : '';
+
+      saveState();
+      updateLowStockIndicators();
+      renderInventory();
+      renderClientHistory();
+      closeModal('modal-return-adjust');
+
+      const restockMsg = netDeltaRestocked >= 0
+        ? `並回補 ${netDeltaRestocked.toFixed(1)} 才至實體庫存`
+        : `並從實體庫存扣除 ${Math.abs(netDeltaRestocked).toFixed(1)} 才`;
+      showToast(`已完成退貨折讓修正，${restockMsg}！`, 'success');
+      openShipStatementModal(ord.id);
     }
 
     function getSixMonthAvgFx() {
@@ -2100,166 +3487,6 @@
       openModal('modal-quick-pick');
     }
 
-    function selectSpeciesForQuote(spId) {
-      const sp = state.species.find(s => s.id === spId);
-      if (!sp) return;
-      document.getElementById('qi-species').value = `${sp.name} (${sp.enName})`;
-      document.getElementById('qi-spec').value = sp.spec;
-      document.getElementById('qi-price').value = sp.sellPrice;
-      document.getElementById('qi-species-id').value = sp.id;
-      document.getElementById('qi-cost-usd-bf').value = (sp.costMbf / 1000).toFixed(4);
-      document.getElementById('qi-lc-fee').value = sp.lcFeePct ?? 3.0;
-      document.getElementById('qi-misc-twd').value = sp.miscTwdPerCai ?? 0;
-      closeModal('modal-quick-pick');
-      showToast(`已帶入「${sp.name}」，請輸入才數`);
-    }
-
-    function addQuoteItem() {
-      const species = document.getElementById('qi-species').value.trim();
-      const spec = document.getElementById('qi-spec').value.trim();
-      const cai = parseFloat(document.getElementById('qi-cai').value);
-      const price = parseFloat(document.getElementById('qi-price').value);
-      const speciesId = document.getElementById('qi-species-id').value;
-      const costUsdBf = parseFloat(document.getElementById('qi-cost-usd-bf').value) || 0;
-      const lcFeePct = parseFloat(document.getElementById('qi-lc-fee').value) || 0;
-      const miscTwdPerCai = parseFloat(document.getElementById('qi-misc-twd').value) || 0;
-
-      if (!species || !spec || isNaN(cai) || cai <= 0 || isNaN(price) || price <= 0) {
-        showToast('請完整填寫樹種、規格、才數與單價', 'error');
-        return;
-      }
-
-      quoteItems.push({
-        species,
-        spec,
-        cai: Number(cai.toFixed(1)),
-        price: Math.round(price),
-        speciesId,
-        costUsdBf,
-        lcFeePct,
-        miscTwdPerCai
-      });
-
-      document.getElementById('qi-species').value = '';
-      document.getElementById('qi-spec').value = '';
-      document.getElementById('qi-cai').value = '';
-      document.getElementById('qi-price').value = '';
-      document.getElementById('qi-species-id').value = '';
-      document.getElementById('qi-cost-usd-bf').value = '0';
-      document.getElementById('qi-lc-fee').value = '3.0';
-      document.getElementById('qi-misc-twd').value = '0';
-
-      renderQuoteItems();
-      showToast('已加入報價清單', 'success');
-    }
-
-    function removeQuoteItem(index) {
-      quoteItems.splice(index, 1);
-      renderQuoteItems();
-    }
-
-    function getQuoteItemCostDetails(item) {
-      const sp = item.speciesId ? state.species.find(s => s.id === item.speciesId) : null;
-      const costUsdBf = sp ? (sp.costMbf / 1000) : (item.costUsdBf || 0);
-      const lcFeePct = sp ? (sp.lcFeePct || 0) : (item.lcFeePct || 0);
-      const miscTwd = sp ? (sp.miscTwdPerCai || 0) : (item.miscTwdPerCai || 0);
-
-      let appliedFx = getEstimatedRepaymentFx();
-      let isSettled = false;
-
-      if (quoteFxMode === 'spot') {
-        appliedFx = Number(state.fx.spot);
-      } else if (sp && sp.lcStatus === 'settled' && Number(sp.actualRepaymentFx) > 0) {
-        appliedFx = Number(sp.actualRepaymentFx);
-        isSettled = true;
-      }
-
-      const effectiveUsdBf = costUsdBf * (1 + lcFeePct / 100);
-      const costPerCai = costUsdBf > 0 ? (((effectiveUsdBf * appliedFx) / BF_TO_CAI_EXACT) + miscTwd) : 0;
-
-      return { costPerCai, appliedFx, isSettled, lcFeePct, miscTwd, hasCost: costUsdBf > 0 };
-    }
-
-    function renderQuoteItems() {
-      const container = document.getElementById('q-items-container');
-      const countEl = document.getElementById('q-item-count');
-      const totalCaiEl = document.getElementById('q-total-cai');
-      const totalAmtEl = document.getElementById('q-total-amount');
-      const marginBadge = document.getElementById('q-margin-badge');
-
-      countEl.textContent = quoteItems.length;
-
-      if (quoteItems.length === 0) {
-        container.innerHTML = `<p class="text-center text-muted text-sm" style="padding: 18px 0;">尚未加入任何板材項目，請從上方新增或從樹種庫快選。</p>`;
-        totalCaiEl.textContent = '0.0 才';
-        totalAmtEl.textContent = 'NT$ 0';
-        marginBadge.textContent = '預估毛利 --%';
-        return;
-      }
-
-      let totalCai = 0;
-      let totalRevenue = 0;
-      let totalCostTwd = 0;
-      let hasCostInfo = false;
-      let allSettled = true;
-
-      container.innerHTML = quoteItems.map((item, idx) => {
-        const subTotal = Math.round(item.cai * item.price);
-        totalCai += item.cai;
-        totalRevenue += subTotal;
-
-        const cInfo = getQuoteItemCostDetails(item);
-        let marginHtml = '';
-        if (cInfo.hasCost) {
-          hasCostInfo = true;
-          if (!cInfo.isSettled) allSettled = false;
-          totalCostTwd += cInfo.costPerCai * item.cai;
-          const itemMargin = ((item.price - cInfo.costPerCai) / item.price) * 100;
-          const statusTag = quoteFxMode === 'spot'
-            ? `現賣 ${cInfo.appliedFx}`
-            : (cInfo.isSettled ? `✅ 已還款鎖定 ${cInfo.appliedFx}` : `⏳ 暫估還款 ${cInfo.appliedFx} (含L/C ${cInfo.lcFeePct}%)`);
-
-          marginHtml = `
-            <div style="margin-top:6px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-              <span class="text-xs text-sub">${statusTag}</span>
-              <span class="badge ${itemMargin >= 15 ? 'badge-green' : 'badge-red'}">含息雜成本 $${Math.round(cInfo.costPerCai)}/才 (${cInfo.isSettled ? '真實' : '預估'}毛利 ${itemMargin.toFixed(1)}%)</span>
-            </div>
-          `;
-        }
-
-        return `
-          <div class="quote-item-card">
-            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
-              <div>
-                <div class="font-bold text-base">${item.species}</div>
-                <div class="text-xs text-sub">${item.spec}</div>
-              </div>
-              <button class="btn btn-subtle btn-sm text-red" onclick="removeQuoteItem(${idx})" style="padding:4px 9px; min-height:28px;">刪除</button>
-            </div>
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color);">
-              <span class="text-sm mono">${item.cai} 才 × NT$ ${item.price}</span>
-              <strong class="mono text-wood">NT$ ${subTotal.toLocaleString()}</strong>
-            </div>
-            ${marginHtml}
-          </div>
-        `;
-      }).join('');
-
-      totalCaiEl.textContent = `${totalCai.toFixed(1)} 才`;
-      totalAmtEl.textContent = `NT$ ${totalRevenue.toLocaleString()}`;
-
-      if (hasCostInfo && totalRevenue > 0) {
-        const overallMargin = ((totalRevenue - totalCostTwd) / totalRevenue) * 100;
-        const profitTwd = Math.round(totalRevenue - totalCostTwd);
-        const labelPrefix = (quoteFxMode === 'lc' && allSettled) ? '真實毛利' : '預估毛利';
-        marginBadge.textContent = `${labelPrefix} ${overallMargin.toFixed(1)}% ($${profitTwd.toLocaleString()})`;
-        marginBadge.className = 'badge ' + (overallMargin >= 15 ? 'badge-green' : 'badge-red');
-      } else {
-        marginBadge.textContent = '無成本基準';
-        marginBadge.className = 'badge badge-wood';
-      }
-    }
-
     function resetQuoteForm() {
       document.getElementById('q-client').value = '';
       document.getElementById('q-contact').value = '';
@@ -2362,91 +3589,12 @@
       copyStringToClipboard(text, '報價單文字已複製！可直接貼上 LINE 傳送');
     }
 
-    // Option A: Save as Pending Order (reserves stock without deducting physical inventory until actual tally)
     function savePendingOrder() {
       createOrderRecord('pending');
     }
 
-    // Option B: Direct Ship & Deduct Inventory immediately
     function confirmQuoteOrder() {
       createOrderRecord('shipped');
-    }
-
-    function createOrderRecord(orderStatus) {
-      const client = document.getElementById('q-client').value.trim();
-      if (!client) {
-        showToast('請填寫「客戶 / 木材行名稱」才能建立訂單', 'error');
-        return;
-      }
-      if (quoteItems.length === 0) {
-        showToast('請先加入報價項目', 'error');
-        return;
-      }
-
-      const date = document.getElementById('q-date').value || new Date().toISOString().slice(0, 10);
-      const contact = document.getElementById('q-contact').value.trim();
-      const note = document.getElementById('q-note').value.trim();
-
-      let totalCai = 0;
-      let totalAmount = 0;
-
-      const snapshotItems = quoteItems.map(item => {
-        totalCai += item.cai;
-        totalAmount += Math.round(item.cai * item.price);
-        const cInfo = getQuoteItemCostDetails(item);
-
-        // Only deduct physical inventory immediately if status is 'shipped'
-        if (orderStatus === 'shipped' && item.speciesId) {
-          const sp = state.species.find(s => s.id === item.speciesId);
-          if (sp) {
-            sp.stockCai = Math.max(0, Math.round((sp.stockCai - item.cai) * 10) / 10);
-          }
-        }
-
-        return {
-          speciesId: item.speciesId || '',
-          species: item.species,
-          spec: item.spec,
-          quotedCai: item.cai,
-          cai: item.cai,
-          price: item.price,
-          costUsdBf: item.costUsdBf || 0,
-          lcFeePct: cInfo.lcFeePct,
-          miscTwdPerCai: cInfo.miscTwd,
-          provisionalFxUsed: cInfo.appliedFx,
-          provisionalCostPerCai: Number(cInfo.costPerCai.toFixed(2))
-        };
-      });
-
-      const roundedTotalCai = Number(totalCai.toFixed(1));
-
-      state.orders.unshift({
-        id: 'ord-' + Date.now(),
-        status: orderStatus,
-        client,
-        contact,
-        date,
-        shipDate: orderStatus === 'shipped' ? date : null,
-        shipNote: orderStatus === 'shipped' ? (note || '報價當日直接出貨') : '',
-        note,
-        items: snapshotItems,
-        quotedTotalCai: roundedTotalCai,
-        quotedTotalAmount: totalAmount,
-        totalCai: roundedTotalCai,
-        totalAmount
-      });
-
-      saveState();
-      updateLowStockIndicators();
-      updatePendingOrderIndicators();
-      populateClientSuggestions();
-      resetQuoteForm();
-
-      if (orderStatus === 'pending') {
-        showToast(`已建立「${client}」待出貨預訂單！實體庫存尚未扣除，待檢尺核銷`, 'success');
-      } else {
-        showToast(`已確認「${client}」直接出貨並扣除實體庫存！`, 'success');
-      }
     }
 
     // ========================================================================
@@ -2533,7 +3681,6 @@
               </div>
             </div>
 
-            <!-- 180-Day L/C Status Strip -->
             <div class="lc-strip ${costInfo.isSettled ? 'settled' : ''}">
               <div>
                 ${getLcMaturityBadge(sp.lcMaturityDate, sp.lcStatus)}
@@ -2735,7 +3882,6 @@
       showToast('已刪除該樹種項目');
     }
 
-    // One-Click Low-Stock Foreign Supplier RFQ Modal
     let currentRfqList = [];
 
     function openRfqModal() {
@@ -2997,7 +4143,6 @@
       document.getElementById('fx-manual-input').value = spot.toFixed(2);
       document.getElementById('fx-buffer-input').value = buffer.toFixed(2);
 
-      // Render Pure CSS Bar Chart
       const chartBox = document.getElementById('fx-bar-chart');
       const floor = minRate - 0.35;
       const ceiling = Math.max(maxRate, spot) + 0.15;
@@ -3049,7 +4194,6 @@
         const data = await res.json();
         const midRate = data && data.rates && data.rates.TWD;
         if (midRate && midRate > 20) {
-          // Approximate bank cash sell spread (+0.12 TWD over mid-market)
           const cashSellApprox = Number((midRate + 0.12).toFixed(2));
           state.fx.spot = cashSellApprox;
           state.fx.lastUpdated = `即時連線參考 (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
@@ -3103,705 +4247,6 @@
       const uniqueClients = [...new Set(state.orders.map(o => o.client))];
       document.getElementById('client-suggestions').innerHTML = uniqueClients
         .map(c => `<option value="${c}">`).join('');
-    }
-
-    // Evaluates each order's provisional vs. realized profit by checking linked species L/C settlement status
-    function evaluateOrderProfit(order) {
-      let totalRevenue = order.totalAmount || 0;
-      let provisionalTotalCost = 0;
-      let currentTotalCost = 0;
-      let hasCostBasis = false;
-      let settledItemCount = 0;
-      let totalTrackableItems = 0;
-
-      const evaluatedItems = order.items.map(it => {
-        const subRev = Math.round(it.cai * it.price);
-        const sp = it.speciesId ? state.species.find(s => s.id === it.speciesId) : null;
-        const costUsdBf = sp ? (sp.costMbf / 1000) : (it.costUsdBf || 0);
-        const lcFeePct = sp ? (sp.lcFeePct ?? 0) : (it.lcFeePct ?? 0);
-        const miscTwd = sp ? (sp.miscTwdPerCai ?? 0) : (it.miscTwdPerCai ?? 0);
-
-        if (costUsdBf <= 0) {
-          return { ...it, subRev, hasCost: false };
-        }
-
-        hasCostBasis = true;
-        totalTrackableItems++;
-
-        const provCostPerCai = it.provisionalCostPerCai || (((costUsdBf * (1 + lcFeePct / 100) * (it.provisionalFxUsed || getEstimatedRepaymentFx())) / BF_TO_CAI_EXACT) + miscTwd);
-        provisionalTotalCost += provCostPerCai * it.cai;
-
-        let isSettled = false;
-        let currentCostPerCai = provCostPerCai;
-        let appliedFx = it.provisionalFxUsed || getEstimatedRepaymentFx();
-
-        if (sp && sp.lcStatus === 'settled' && Number(sp.actualRepaymentFx) > 0) {
-          isSettled = true;
-          settledItemCount++;
-          appliedFx = Number(sp.actualRepaymentFx);
-          currentCostPerCai = (((costUsdBf * (1 + lcFeePct / 100) * appliedFx) / BF_TO_CAI_EXACT) + miscTwd);
-        }
-
-        currentTotalCost += currentCostPerCai * it.cai;
-
-        return {
-          ...it,
-          subRev,
-          hasCost: true,
-          isSettled,
-          appliedFx,
-          provCostPerCai,
-          currentCostPerCai
-        };
-      });
-
-      const allSettled = hasCostBasis && totalTrackableItems > 0 && settledItemCount === totalTrackableItems;
-      const provProfit = Math.round(totalRevenue - provisionalTotalCost);
-      const currentProfit = Math.round(totalRevenue - currentTotalCost);
-      const currentMarginPct = totalRevenue > 0 ? ((currentProfit / totalRevenue) * 100).toFixed(1) : '0.0';
-      const fxVarianceTwd = currentProfit - provProfit; // Positive = FX gain compared to estimate
-
-      return {
-        hasCostBasis,
-        allSettled,
-        provProfit,
-        currentProfit,
-        currentMarginPct,
-        fxVarianceTwd,
-        evaluatedItems
-      };
-    }
-
-    function renderClientHistory() {
-      updatePendingOrderIndicators();
-      const keyword = (document.getElementById('client-search').value || '').toLowerCase();
-      const profitFilter = document.getElementById('client-profit-filter').value;
-      const container = document.getElementById('client-cycles-list');
-
-      const clientMap = {};
-      state.orders.forEach(ord => {
-        const status = ord.status || 'shipped';
-        const evalData = evaluateOrderProfit(ord);
-
-        if (profitFilter === 'pending' && status !== 'pending') return;
-        if (profitFilter === 'shipped' && status !== 'shipped') return;
-        if (profitFilter === 'provisional' && evalData.allSettled) return;
-        if (profitFilter === 'settled' && !evalData.allSettled) return;
-
-        if (!clientMap[ord.client]) {
-          clientMap[ord.client] = {
-            name: ord.client,
-            contact: ord.contact || '',
-            orders: []
-          };
-        }
-        clientMap[ord.client].orders.push({ ...ord, status, evalData });
-      });
-
-      const clients = Object.values(clientMap).filter(c => {
-        if (!keyword) return true;
-        const matchName = c.name.toLowerCase().includes(keyword);
-        const matchItems = c.orders.some(o => o.items.some(it => it.species.toLowerCase().includes(keyword)));
-        return matchName || matchItems;
-      });
-
-      if (clients.length === 0) {
-        container.innerHTML = `<p class="text-center text-muted text-sm" style="padding:20px 0;">查無符合的廠商或訂單紀錄。</p>`;
-        return;
-      }
-
-      const todayMs = Date.now();
-
-      container.innerHTML = clients.map(c => {
-        const sortedAsc = [...c.orders].sort((a, b) => new Date(a.date) - new Date(b.date));
-        const latestOrder = sortedAsc[sortedAsc.length - 1];
-        const daysSinceLast = Math.max(0, Math.floor((todayMs - new Date(latestOrder.date).getTime()) / 86400000));
-
-        let avgCycleDays = null;
-        if (sortedAsc.length >= 2) {
-          let diffSum = 0;
-          for (let i = 1; i < sortedAsc.length; i++) {
-            const d = (new Date(sortedAsc[i].date) - new Date(sortedAsc[i - 1].date)) / 86400000;
-            diffSum += Math.max(1, d);
-          }
-          avgCycleDays = Math.round(diffSum / (sortedAsc.length - 1));
-        }
-
-        const shippedOrders = c.orders.filter(o => o.status === 'shipped');
-        const pendingOrders = c.orders.filter(o => o.status === 'pending');
-        const totalShippedSpent = shippedOrders.reduce((s, o) => s + o.totalAmount, 0);
-        const totalShippedCai = shippedOrders.reduce((s, o) => s + o.totalCai, 0);
-        const needFollowUp = avgCycleDays !== null && daysSinceLast >= avgCycleDays;
-
-        const ordersDesc = [...sortedAsc].reverse();
-
-        return `
-          <div class="species-card ${needFollowUp ? 'low-stock' : ''}">
-            <div class="species-top">
-              <div>
-                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                  <strong class="text-base">${c.name}</strong>
-                  ${pendingOrders.length > 0 ? `<span class="badge badge-gold">📦 ${pendingOrders.length} 筆待出貨</span>` : ''}
-                  ${needFollowUp ? '<span class="badge badge-red">🔔 已達回購週期，建議聯繫</span>' : '<span class="badge badge-wood">合作廠商</span>'}
-                </div>
-                <div class="text-xs text-muted">${c.contact || '無聯絡電話'} ｜ 已出貨 ${shippedOrders.length} 筆 / 待出貨 ${pendingOrders.length} 筆</div>
-              </div>
-              <button class="btn btn-gold btn-sm" onclick="quickRequoteClient('${c.name.replace(/'/g, "\\'")}')">再次報價</button>
-            </div>
-
-            <div class="species-metrics">
-              <div class="metric-box">
-                <span>平均購買週期</span>
-                <strong class="mono">${avgCycleDays !== null ? `約 ${avgCycleDays} 天` : '單次採購'}</strong>
-              </div>
-              <div class="metric-box">
-                <span>距上次交易</span>
-                <strong class="mono ${needFollowUp ? 'text-red' : ''}">${daysSinceLast} 天前</strong>
-              </div>
-              <div class="metric-box">
-                <span>實際已出貨累計</span>
-                <strong class="mono text-wood">NT$ ${totalShippedSpent.toLocaleString()}</strong>
-                <span style="font-size:10.5px;">實出共 ${totalShippedCai.toFixed(1)} 才</span>
-              </div>
-            </div>
-
-            <div class="text-xs font-semibold text-sub" style="margin-bottom:6px;">報價預訂與實際出貨核銷明細：</div>
-            ${ordersDesc.map(o => {
-              const isPending = o.status === 'pending';
-              const ev = o.evalData;
-              const qCai = Number(o.quotedTotalCai ?? o.totalCai);
-              const qAmt = Number(o.quotedTotalAmount ?? o.totalAmount);
-              const diffCai = Number((o.totalCai - qCai).toFixed(1));
-              const diffAmt = o.totalAmount - qAmt;
-
-              let profitBadgeHtml = '';
-              if (ev.hasCostBasis) {
-                if (ev.allSettled) {
-                  const diffSign = ev.fxVarianceTwd >= 0 ? '+' : '';
-                  profitBadgeHtml = `
-                    <div style="margin-top:6px; padding-top:6px; border-top:1px dashed #b7dfc4; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                      <span class="badge badge-green">✅ 最終真實毛利：NT$ ${ev.currentProfit.toLocaleString()} (${ev.currentMarginPct}%)</span>
-                      <span class="text-xs mono ${ev.fxVarianceTwd >= 0 ? 'text-green' : 'text-red'}">較暫估匯差 ${diffSign}$${ev.fxVarianceTwd.toLocaleString()}</span>
-                    </div>
-                  `;
-                } else {
-                  profitBadgeHtml = `
-                    <div style="margin-top:6px; padding-top:6px; border-top:1px dashed var(--gold-border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                      <span class="badge badge-gold">⏳ ${isPending ? '預訂試算' : '實出暫估'}毛利：NT$ ${ev.currentProfit.toLocaleString()} (${ev.currentMarginPct}%)</span>
-                      <span class="text-xs text-muted">待 L/C 到期還款後自動結算真實毛利</span>
-                    </div>
-                  `;
-                }
-              }
-
-              return `
-                <div style="background:${isPending ? '#fffdf8' : 'var(--bg-subtle)'}; border:1.5px solid ${isPending ? 'var(--gold-accent)' : 'var(--border-color)'}; border-radius:8px; padding:10px; margin-bottom:8px; font-size:12.5px;">
-                  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
-                    <div>
-                      ${isPending
-                        ? `<span class="badge badge-gold">📦 待出貨預訂 (未扣實體庫存)</span>`
-                        : `<span class="badge badge-green">🚚 已實際出貨 (已扣庫存)</span>`}
-                      <strong class="mono" style="margin-left:4px;">報價 ${o.date}${!isPending && o.shipDate ? ` → 出貨 ${o.shipDate}` : ''}</strong>
-                    </div>
-                    <div>
-                      ${isPending
-                        ? `<button class="btn btn-green btn-sm" onclick="openShipVerifyModal('${o.id}')">🚚 實際出貨核銷</button>`
-                        : `<div style="display:flex; gap:6px; flex-wrap:wrap;">
-                            <button class="btn btn-subtle btn-sm text-red" onclick="openReturnAdjustModal('${o.id}')">↩️ 退貨 / 修正</button>
-                            <button class="btn btn-outline btn-sm" onclick="openShipStatementModal('${o.id}')">📄 實出對帳單</button>
-                          </div>`}
-                    </div>
-                  </div>
-
-                  <!-- Side-by-Side Quoted vs Actual Summary -->
-                  ${isPending ? `
-                    <div style="background:var(--gold-bg); padding:6px 8px; border-radius:6px; margin-bottom:6px; display:flex; justify-content:space-between;">
-                      <span>原報價預訂：<strong>${qCai.toFixed(1)} 才</strong></span>
-                      <strong class="mono text-wood">預估金額 NT$ ${qAmt.toLocaleString()}</strong>
-                    </div>
-                  ` : `
-                    <div style="background:#ffffff; border:1px solid var(--border-color); padding:6px 8px; border-radius:6px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                      <div>
-                        <span class="text-muted">原報價：</span><span class="mono">${qCai.toFixed(1)} 才 ($${qAmt.toLocaleString()})</span>
-                        <span style="margin:0 4px;">→</span>
-                        <strong class="text-wood">${(o.returnedTotalCai || 0) > 0 ? '淨實出' : '實際出貨'}：</strong><strong class="mono text-wood">${o.totalCai.toFixed(1)} 才 ($${o.totalAmount.toLocaleString()})</strong>
-                      </div>
-                      <div style="display:flex; gap:4px; flex-wrap:wrap;">
-                        ${(o.returnedTotalCai || 0) > 0 ? `<span class="badge badge-red mono">↩️ 已退貨 -${Number(o.returnedTotalCai).toFixed(1)} 才 (-$${Number(o.returnedTotalAmount || 0).toLocaleString()})</span>` : ''}
-                        <span class="badge ${diffCai === 0 ? 'badge-wood' : (diffCai > 0 ? 'badge-green' : 'badge-red')} mono">
-                          差異 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才 (${diffAmt >= 0 ? '+' : ''}$${diffAmt.toLocaleString()})
-                        </span>
-                      </div>
-                    </div>
-                  `}
-
-                  ${ev.evaluatedItems.map(it => {
-                    const itemQCai = Number(it.quotedCai ?? it.cai);
-                    const itemRetCai = Number(it.returnedCai || 0);
-                    const itemGrossShippedCai = Number((it.cai + itemRetCai).toFixed(1));
-                    const itemDiff = Number((it.cai - itemQCai).toFixed(1));
-                    return `
-                      <div class="text-sub" style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:3px;">
-                        <div>
-                          <span>• ${it.species} (${it.spec})</span><br>
-                          <span class="mono text-xs" style="padding-left:10px;">
-                            ${isPending
-                              ? `預訂 ${itemQCai} 才 × $${it.price}`
-                              : (itemRetCai > 0
-                                ? `報價 ${itemQCai} → 初出 ${itemGrossShippedCai} → <strong class="text-red">退回 -${itemRetCai}</strong> → <strong>淨實出 ${it.cai} 才</strong> × $${it.price}`
-                                : `報價 ${itemQCai} 才 → <strong>實出 ${it.cai} 才</strong> (${itemDiff >= 0 ? '+' : ''}${itemDiff} 才) × $${it.price}`)}
-                          </span>
-                        </div>
-                        ${it.hasCost ? `<span class="mono text-xs ${it.isSettled ? 'text-green' : 'text-muted'}">${it.isSettled ? `實付匯率${it.appliedFx}` : `暫估匯率${it.appliedFx}`}</span>` : ''}
-                      </div>
-                    `;
-                  }).join('')}
-
-                  ${o.returnReason ? `<div class="text-xs text-red" style="margin-top:4px;">↩️ 退貨備註 (${o.returnDate || ''})：${o.returnReason}</div>` : ''}
-
-                  ${profitBadgeHtml}
-                </div>
-              `;
-            }).join('')}
-          </div>
-        `;
-      }).join('');
-    }
-
-    // ========================================================================
-    // ACTUAL SHIPMENT VERIFICATION & RECONCILIATION MODALS
-    // ========================================================================
-    function openShipVerifyModal(orderId) {
-      const ord = state.orders.find(o => o.id === orderId);
-      if (!ord) return;
-
-      document.getElementById('sv-order-id').value = ord.id;
-      document.getElementById('sv-ship-date').value = new Date().toISOString().slice(0, 10);
-      document.getElementById('sv-ship-note').value = ord.note || '';
-
-      document.getElementById('sv-order-header').innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <strong class="text-base">${ord.client}</strong>
-          <span class="text-xs text-muted">報價單日期：${ord.date}</span>
-        </div>
-        <div class="text-xs text-sub" style="margin-top:3px;">
-          原報價總計：<strong class="mono">${Number(ord.quotedTotalCai ?? ord.totalCai).toFixed(1)} 才</strong> ｜ 原報價金額：<strong class="mono">NT$ ${Number(ord.quotedTotalAmount ?? ord.totalAmount).toLocaleString()}</strong>
-        </div>
-      `;
-
-      document.getElementById('sv-items-list').innerHTML = ord.items.map((it, idx) => {
-        const qCai = Number(it.quotedCai ?? it.cai);
-        const sp = it.speciesId ? state.species.find(s => s.id === it.speciesId) : null;
-        return `
-          <div class="quote-item-card" style="margin-bottom:8px;">
-            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px;">
-              <div>
-                <strong>${idx + 1}. ${it.species}</strong>
-                <div class="text-xs text-sub">${it.spec} ｜ 單價 NT$ ${it.price}/才</div>
-                ${sp ? `<div class="text-xs text-muted">目前倉庫實體庫存：<strong class="mono">${sp.stockCai.toLocaleString()} 才</strong></div>` : ''}
-              </div>
-              <span class="badge badge-wood mono">原報價 ${qCai} 才</span>
-            </div>
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color); gap:8px;">
-              <label style="margin:0; font-size:13px; color:var(--wood-dark);">實際檢尺出貨才數：</label>
-              <div style="display:flex; align-items:center; gap:6px;">
-                <input type="number" id="sv-actual-cai-${idx}" value="${qCai}" step="0.1" style="width:120px; padding:6px 10px; font-weight:700; border-color:var(--forest-green);"
-                  oninput="updateShipVerifySummary()" />
-                <span class="text-xs font-bold">才</span>
-              </div>
-            </div>
-          </div>
-        `;
-      }).join('');
-
-      updateShipVerifySummary();
-      openModal('modal-ship-verify');
-    }
-
-    function updateShipVerifySummary() {
-      const orderId = document.getElementById('sv-order-id').value;
-      const ord = state.orders.find(o => o.id === orderId);
-      if (!ord) return;
-
-      let quotedTotalCai = 0;
-      let quotedTotalAmt = 0;
-      let actualTotalCai = 0;
-      let actualTotalAmt = 0;
-
-      ord.items.forEach((it, idx) => {
-        const qCai = Number(it.quotedCai ?? it.cai);
-        const inputEl = document.getElementById(`sv-actual-cai-${idx}`);
-        const aCai = inputEl ? (parseFloat(inputEl.value) || 0) : qCai;
-
-        quotedTotalCai += qCai;
-        quotedTotalAmt += Math.round(qCai * it.price);
-        actualTotalCai += aCai;
-        actualTotalAmt += Math.round(aCai * it.price);
-      });
-
-      const diffCai = Number((actualTotalCai - quotedTotalCai).toFixed(1));
-      const diffAmt = actualTotalAmt - quotedTotalAmt;
-
-      document.getElementById('sv-diff-summary').innerHTML = `
-        <div class="result-grid">
-          <div class="result-item">
-            <label>原報價 vs. 實際出貨才數</label>
-            <div class="val mono" style="font-size:16px;">${quotedTotalCai.toFixed(1)} → ${actualTotalCai.toFixed(1)} 才</div>
-            <div class="text-xs" style="color:#ffd584;">才數差異：${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才</div>
-          </div>
-          <div class="result-item">
-            <label>實際應收請款金額 (未稅)</label>
-            <div class="val mono" style="font-size:17px;">NT$ ${actualTotalAmt.toLocaleString()}</div>
-            <div class="text-xs" style="color:#ffd584;">較原報價 ${diffAmt >= 0 ? '+' : ''}NT$ ${diffAmt.toLocaleString()}</div>
-          </div>
-        </div>
-      `;
-    }
-
-    function submitShipmentVerification() {
-      const orderId = document.getElementById('sv-order-id').value;
-      const ord = state.orders.find(o => o.id === orderId);
-      if (!ord) return;
-
-      const shipDate = document.getElementById('sv-ship-date').value || new Date().toISOString().slice(0, 10);
-      const shipNote = document.getElementById('sv-ship-note').value.trim();
-
-      let actualTotalCai = 0;
-      let actualTotalAmt = 0;
-
-      for (let idx = 0; idx < ord.items.length; idx++) {
-        const inputEl = document.getElementById(`sv-actual-cai-${idx}`);
-        const aCai = parseFloat(inputEl.value);
-        if (isNaN(aCai) || aCai <= 0) {
-          showToast(`第 ${idx + 1} 項實際出貨才數必須大於 0`, 'error');
-          return;
-        }
-      }
-
-      ord.items.forEach((it, idx) => {
-        const aCai = Number(parseFloat(document.getElementById(`sv-actual-cai-${idx}`).value).toFixed(1));
-        if (typeof it.quotedCai !== 'number') {
-          it.quotedCai = it.cai;
-        }
-        it.cai = aCai;
-        actualTotalCai += aCai;
-        actualTotalAmt += Math.round(aCai * it.price);
-
-        // Deduct ACTUAL shipped Cai from physical inventory
-        if (it.speciesId) {
-          const sp = state.species.find(s => s.id === it.speciesId);
-          if (sp) {
-            sp.stockCai = Math.max(0, Math.round((sp.stockCai - aCai) * 10) / 10);
-          }
-        }
-      });
-
-      if (typeof ord.quotedTotalCai !== 'number') ord.quotedTotalCai = ord.totalCai;
-      if (typeof ord.quotedTotalAmount !== 'number') ord.quotedTotalAmount = ord.totalAmount;
-
-      ord.status = 'shipped';
-      ord.shipDate = shipDate;
-      ord.shipNote = shipNote;
-      ord.totalCai = Number(actualTotalCai.toFixed(1));
-      ord.totalAmount = actualTotalAmt;
-
-      saveState();
-      updateLowStockIndicators();
-      updatePendingOrderIndicators();
-      renderInventory();
-      renderClientHistory();
-      closeModal('modal-ship-verify');
-      showToast(`已完成實際出貨核銷，並依實出 ${ord.totalCai} 才扣除實體庫存！`, 'success');
-      openShipStatementModal(ord.id);
-    }
-
-    function openShipStatementModal(orderId) {
-      const ord = state.orders.find(o => o.id === orderId);
-      if (!ord) return;
-      activeStatementOrderId = ord.id;
-
-      const qTotalCai = Number(ord.quotedTotalCai ?? ord.totalCai);
-      const qTotalAmt = Number(ord.quotedTotalAmount ?? ord.totalAmount);
-      const retTotalCai = Number(ord.returnedTotalCai || 0);
-      const retTotalAmt = Number(ord.returnedTotalAmount || 0);
-      const grossShippedCai = Number((ord.totalCai + retTotalCai).toFixed(1));
-      const diffCai = Number((ord.totalCai - qTotalCai).toFixed(1));
-      const diffAmt = ord.totalAmount - qTotalAmt;
-
-      const rowsHtml = ord.items.map((it, i) => {
-        const qCai = Number(it.quotedCai ?? it.cai);
-        const retCai = Number(it.returnedCai || 0);
-        const grossCai = Number((it.cai + retCai).toFixed(1));
-        const itemDiff = Number((it.cai - qCai).toFixed(1));
-        const subActual = Math.round(it.cai * it.price);
-        return `
-          <tr>
-            <td><strong>${i + 1}. ${it.species}</strong><br><span class="text-xs text-sub">${it.spec}</span></td>
-            <td class="text-right mono text-muted">${qCai.toFixed(1)}</td>
-            <td class="text-right mono font-bold">
-              ${retCai > 0
-                ? `<span class="text-muted">${grossCai.toFixed(1)}</span><br><span class="text-xs text-red">退 -${retCai.toFixed(1)}</span><br>淨 ${it.cai.toFixed(1)}`
-                : `${it.cai.toFixed(1)}<br><span class="text-xs ${itemDiff >= 0 ? 'text-green' : 'text-red'}">(${itemDiff >= 0 ? '+' : ''}${itemDiff})</span>`}
-            </td>
-            <td class="text-right mono">$${it.price}</td>
-            <td class="text-right mono font-bold">$${subActual.toLocaleString()}</td>
-          </tr>
-        `;
-      }).join('');
-
-      document.getElementById('ship-statement-paper').innerHTML = `
-        <div style="text-align:center; border-bottom:2px solid var(--wood-dark); padding-bottom:10px; margin-bottom:12px;">
-          <div style="font-size:18px; font-weight:700; color:var(--wood-dark);">森匯國際木業有限公司</div>
-          <div class="text-xs text-sub">實際出貨檢尺對帳單 DELIVERY & TALLY STATEMENT</div>
-        </div>
-        <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:10px; gap:8px;">
-          <div>
-            <div><strong>客戶名稱：</strong>${ord.client}</div>
-            ${ord.contact ? `<div><strong>聯絡資訊：</strong>${ord.contact}</div>` : ''}
-          </div>
-          <div class="text-right">
-            <div><strong>原報價日：</strong>${ord.date}</div>
-            <div><strong>實際出貨日：</strong>${ord.shipDate || ord.date}</div>
-            ${ord.returnDate ? `<div class="text-red"><strong>退貨修正日：</strong>${ord.returnDate}</div>` : ''}
-          </div>
-        </div>
-        <table class="quote-table">
-          <thead>
-            <tr>
-              <th>品名 / 規格</th>
-              <th class="text-right">原報價</th>
-              <th class="text-right">淨實出才數</th>
-              <th class="text-right">單價</th>
-              <th class="text-right">淨實出小計</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-        <div style="text-align:right; margin-top:10px; padding-top:8px; border-top:1.5px solid var(--wood-dark);">
-          <div class="text-xs text-sub">原報價總計：${qTotalCai.toFixed(1)} 才（NT$ ${qTotalAmt.toLocaleString()}）</div>
-          ${retTotalCai > 0 ? `
-            <div class="text-xs text-sub" style="margin-top:2px;">初出檢尺總才數：${grossShippedCai.toFixed(1)} 才</div>
-            <div class="text-xs text-red font-semibold" style="margin-top:2px;">↩️ 退貨扣減折讓：-${retTotalCai.toFixed(1)} 才（-NT$ ${retTotalAmt.toLocaleString()}）</div>
-          ` : ''}
-          <div class="text-sm" style="margin-top:2px;">${retTotalCai > 0 ? '退貨後淨實出總才數' : '實際檢尺出貨總才數'}：<strong class="mono">${ord.totalCai.toFixed(1)} 才</strong>（較原報價 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）</div>
-          <div class="text-lg font-bold text-wood" style="margin-top:4px;">實際應收總金額 (未稅)：<span class="mono">NT$ ${ord.totalAmount.toLocaleString()}</span></div>
-          <div class="text-xs text-sub">較原報價金額增減：${diffAmt >= 0 ? '+' : ''}NT$ ${diffAmt.toLocaleString()}</div>
-        </div>
-        ${ord.returnReason ? `<div class="text-xs text-red" style="margin-top:8px; background:var(--danger-bg); padding:8px; border-radius:6px;"><strong>↩️ 退貨折讓說明：</strong>${ord.returnReason}</div>` : ''}
-        ${ord.shipNote ? `<div class="text-xs text-sub" style="margin-top:8px; background:var(--bg-subtle); padding:8px; border-radius:6px;"><strong>出貨備註：</strong>${ord.shipNote}</div>` : ''}
-      `;
-
-      openModal('modal-ship-statement');
-    }
-
-    function copyShipStatementText() {
-      const ord = state.orders.find(o => o.id === activeStatementOrderId);
-      if (!ord) return;
-
-      const qTotalCai = Number(ord.quotedTotalCai ?? ord.totalCai);
-      const qTotalAmt = Number(ord.quotedTotalAmount ?? ord.totalAmount);
-      const retTotalCai = Number(ord.returnedTotalCai || 0);
-      const retTotalAmt = Number(ord.returnedTotalAmount || 0);
-      const diffCai = Number((ord.totalCai - qTotalCai).toFixed(1));
-      const diffAmt = ord.totalAmount - qTotalAmt;
-
-      const lines = ord.items.map((it, idx) => {
-        const qCai = Number(it.quotedCai ?? it.cai);
-        const retCai = Number(it.returnedCai || 0);
-        const grossCai = Number((it.cai + retCai).toFixed(1));
-        const itemDiff = Number((it.cai - qCai).toFixed(1));
-        const sub = Math.round(it.cai * it.price);
-        if (retCai > 0) {
-          return `${idx + 1}. ${it.species} (${it.spec})\n   報價 ${qCai}才 → 初出 ${grossCai}才 → 退貨 -${retCai}才 → 淨實出 ${it.cai}才 × $${it.price} = $${sub.toLocaleString()}`;
-        }
-        return `${idx + 1}. ${it.species} (${it.spec})\n   報價 ${qCai}才 → 實出 ${it.cai}才 (${itemDiff >= 0 ? '+' : ''}${itemDiff}才) × $${it.price} = $${sub.toLocaleString()}`;
-      });
-
-      const text = [
-        `【森匯木業｜實際出貨檢尺對帳單】`,
-        `客戶：${ord.client}`,
-        `原報價日：${ord.date} ｜ 實際出貨日：${ord.shipDate || ord.date}`,
-        ord.returnDate ? `退貨修正日：${ord.returnDate}` : '',
-        `------------------------`,
-        ...lines,
-        `------------------------`,
-        `原報價合計：${qTotalCai.toFixed(1)} 才 ($${qTotalAmt.toLocaleString()})`,
-        retTotalCai > 0 ? `退貨折讓扣減：-${retTotalCai.toFixed(1)} 才 (-$${retTotalAmt.toLocaleString()})` : '',
-        `淨實出合計：${ord.totalCai.toFixed(1)} 才（較報價 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）`,
-        `實際應收總額：NT$ ${ord.totalAmount.toLocaleString()} (較報價 ${diffAmt >= 0 ? '+' : ''}$${diffAmt.toLocaleString()})`,
-        ord.returnReason ? `退貨說明：${ord.returnReason}` : '',
-        ord.shipNote ? `出貨備註：${ord.shipNote}` : ''
-      ].filter(Boolean).join('\n');
-
-      copyStringToClipboard(text, '實際出貨對帳單文字已複製！可直接傳送 LINE 請款');
-    }
-
-    // ========================================================================
-    // RETURN / QUANTITY ADJUSTMENT FUNCTIONS (退貨回補庫存與重算帳款)
-    // ========================================================================
-    function openReturnAdjustModal(orderId) {
-      const ord = state.orders.find(o => o.id === orderId);
-      if (!ord) return;
-
-      document.getElementById('ra-order-id').value = ord.id;
-      document.getElementById('ra-date').value = ord.returnDate || new Date().toISOString().slice(0, 10);
-      document.getElementById('ra-reason').value = ord.returnReason || '';
-
-      const grossCai = Number((ord.totalCai + (ord.returnedTotalCai || 0)).toFixed(1));
-      const grossAmt = ord.totalAmount + (ord.returnedTotalAmount || 0);
-
-      document.getElementById('ra-order-header').innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <strong class="text-base">${ord.client}</strong>
-          <span class="text-xs text-muted">出貨日：${ord.shipDate || ord.date}</span>
-        </div>
-        <div class="text-xs text-sub" style="margin-top:3px;">
-          原始實出總計：<strong class="mono">${grossCai.toFixed(1)} 才</strong> ｜ 原始實出金額：<strong class="mono">NT$ ${grossAmt.toLocaleString()}</strong>
-        </div>
-      `;
-
-      document.getElementById('ra-items-list').innerHTML = ord.items.map((it, idx) => {
-        const prevRet = Number(it.returnedCai || 0);
-        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
-        const sp = it.speciesId ? state.species.find(s => s.id === it.speciesId) : null;
-        return `
-          <div class="quote-item-card" style="margin-bottom:8px;">
-            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px;">
-              <div>
-                <strong>${idx + 1}. ${it.species}</strong>
-                <div class="text-xs text-sub">${it.spec} ｜ 單價 NT$ ${it.price}/才</div>
-                ${sp ? `<div class="text-xs text-muted">目前倉庫實體庫存：<strong class="mono">${sp.stockCai.toLocaleString()} 才</strong></div>` : ''}
-              </div>
-              <span class="badge badge-wood mono">初出 ${grossItemCai} 才</span>
-            </div>
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color); gap:8px;">
-              <label style="margin:0; font-size:13px; color:var(--danger-red);">累計退回才數 (上限 ${grossItemCai})：</label>
-              <div style="display:flex; align-items:center; gap:6px;">
-                <input type="number" id="ra-ret-cai-${idx}" value="${prevRet}" min="0" max="${grossItemCai}" step="0.1"
-                  style="width:115px; padding:6px 10px; font-weight:700; border-color:var(--danger-red);"
-                  oninput="updateReturnAdjustSummary()" />
-                <span class="text-xs font-bold">才</span>
-              </div>
-            </div>
-          </div>
-        `;
-      }).join('');
-
-      updateReturnAdjustSummary();
-      openModal('modal-return-adjust');
-    }
-
-    function updateReturnAdjustSummary() {
-      const orderId = document.getElementById('ra-order-id').value;
-      const ord = state.orders.find(o => o.id === orderId);
-      if (!ord) return;
-
-      let totalReturnedCai = 0;
-      let totalReturnedAmt = 0;
-      let netCai = 0;
-      let netAmt = 0;
-      let deltaStockReturn = 0;
-
-      ord.items.forEach((it, idx) => {
-        const prevRet = Number(it.returnedCai || 0);
-        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
-        const inputEl = document.getElementById(`ra-ret-cai-${idx}`);
-        let retCai = inputEl ? (parseFloat(inputEl.value) || 0) : prevRet;
-        retCai = Math.max(0, Math.min(grossItemCai, retCai));
-
-        const remainingCai = Number((grossItemCai - retCai).toFixed(1));
-        totalReturnedCai += retCai;
-        totalReturnedAmt += Math.round(retCai * it.price);
-        netCai += remainingCai;
-        netAmt += Math.round(remainingCai * it.price);
-        deltaStockReturn += (retCai - prevRet);
-      });
-
-      const deltaSign = deltaStockReturn >= 0 ? '+' : '';
-      document.getElementById('ra-summary').innerHTML = `
-        <div class="result-grid">
-          <div class="result-item">
-            <label>累計退貨 / 本次庫存變動</label>
-            <div class="val mono" style="font-size:16px;">退 ${totalReturnedCai.toFixed(1)} 才 (-$${totalReturnedAmt.toLocaleString()})</div>
-            <div class="text-xs" style="color:#ffd584;">實體庫存將調整：${deltaSign}${deltaStockReturn.toFixed(1)} 才</div>
-          </div>
-          <div class="result-item">
-            <label>修正後淨實出與淨請款 (未稅)</label>
-            <div class="val mono" style="font-size:17px;">NT$ ${netAmt.toLocaleString()}</div>
-            <div class="text-xs" style="color:#ffd584;">修正後淨實出：${netCai.toFixed(1)} 才</div>
-          </div>
-        </div>
-      `;
-    }
-
-    function submitReturnAdjustment() {
-      const orderId = document.getElementById('ra-order-id').value;
-      const ord = state.orders.find(o => o.id === orderId);
-      if (!ord) return;
-
-      const returnDate = document.getElementById('ra-date').value || new Date().toISOString().slice(0, 10);
-      const returnReason = document.getElementById('ra-reason').value.trim();
-
-      let totalReturnedCai = 0;
-      let totalReturnedAmt = 0;
-      let netCai = 0;
-      let netAmt = 0;
-      let netDeltaRestocked = 0;
-
-      for (let idx = 0; idx < ord.items.length; idx++) {
-        const it = ord.items[idx];
-        const prevRet = Number(it.returnedCai || 0);
-        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
-        const val = parseFloat(document.getElementById(`ra-ret-cai-${idx}`).value);
-        if (isNaN(val) || val < 0 || val > grossItemCai) {
-          showToast(`第 ${idx + 1} 項退貨才數必須介於 0 與 ${grossItemCai} 才之間`, 'error');
-          return;
-        }
-      }
-
-      ord.items.forEach((it, idx) => {
-        const prevRet = Number(it.returnedCai || 0);
-        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
-        const newRet = Number(parseFloat(document.getElementById(`ra-ret-cai-${idx}`).value).toFixed(1));
-        const deltaRestock = Number((newRet - prevRet).toFixed(1));
-        const remainingCai = Number((grossItemCai - newRet).toFixed(1));
-
-        it.returnedCai = newRet;
-        it.cai = remainingCai;
-
-        totalReturnedCai += newRet;
-        totalReturnedAmt += Math.round(newRet * it.price);
-        netCai += remainingCai;
-        netAmt += Math.round(remainingCai * it.price);
-        netDeltaRestocked += deltaRestock;
-
-        // Add newly returned Cai back to physical inventory (or deduct if return qty was reduced)
-        if (it.speciesId && deltaRestock !== 0) {
-          const sp = state.species.find(s => s.id === it.speciesId);
-          if (sp) {
-            sp.stockCai = Math.max(0, Math.round((sp.stockCai + deltaRestock) * 10) / 10);
-          }
-        }
-      });
-
-      ord.returnedTotalCai = Number(totalReturnedCai.toFixed(1));
-      ord.returnedTotalAmount = totalReturnedAmt;
-      ord.totalCai = Number(netCai.toFixed(1));
-      ord.totalAmount = netAmt;
-      ord.returnDate = ord.returnedTotalCai > 0 ? returnDate : null;
-      ord.returnReason = ord.returnedTotalCai > 0 ? returnReason : '';
-
-      saveState();
-      updateLowStockIndicators();
-      renderInventory();
-      renderClientHistory();
-      closeModal('modal-return-adjust');
-
-      const restockMsg = netDeltaRestocked >= 0
-        ? `並回補 ${netDeltaRestocked.toFixed(1)} 才至實體庫存`
-        : `並從實體庫存扣除 ${Math.abs(netDeltaRestocked).toFixed(1)} 才`;
-      showToast(`已完成退貨折讓修正，${restockMsg}！`, 'success');
-      openShipStatementModal(ord.id);
     }
 
     function quickRequoteClient(clientName) {
