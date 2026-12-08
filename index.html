@@ -1538,6 +1538,44 @@
   </div>
 
   <!-- ========================================================================
+       MODAL 8: RETURN / QUANTITY ADJUSTMENT (退貨回補庫存與折讓修正)
+       ======================================================================== -->
+  <div id="modal-return-adjust" class="modal-backdrop">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3>↩️ 退貨回補庫存與數量折讓修正</h3>
+        <button class="modal-close" onclick="closeModal('modal-return-adjust')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="ra-order-id" />
+        <div id="ra-order-header" style="background:var(--bg-subtle); border:1px solid var(--border-color); border-radius:10px; padding:10px 12px; margin-bottom:12px;"></div>
+
+        <div class="form-grid" style="margin-bottom:8px;">
+          <div class="form-group" style="margin-bottom:6px;">
+            <label>退貨 / 修正日期</label>
+            <input type="date" id="ra-date" />
+          </div>
+          <div class="form-group" style="margin-bottom:6px;">
+            <label>退貨原因 / 備註</label>
+            <input type="text" id="ra-reason" placeholder="例：節眼過多退回 3 片、尺寸不合" />
+          </div>
+        </div>
+
+        <div class="text-xs font-bold text-wood" style="margin-bottom:8px;">
+          請輸入各項目「累計退回才數」（系統將自動回補新增退貨才數至實體庫存，並重算淨應收款與淨毛利）：
+        </div>
+        <div id="ra-items-list"></div>
+
+        <div id="ra-summary" class="result-panel" style="margin-top:10px;"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-subtle" onclick="closeModal('modal-return-adjust')" style="flex:1;">取消</button>
+        <button class="btn btn-danger" onclick="submitReturnAdjustment()" style="flex:2;">確認退貨回補庫存並重算帳款</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
        EMBEDDED JAVASCRIPT APPLICATION LOGIC
        ======================================================================== -->
   <script>
@@ -3268,7 +3306,10 @@
                     <div>
                       ${isPending
                         ? `<button class="btn btn-green btn-sm" onclick="openShipVerifyModal('${o.id}')">🚚 實際出貨核銷</button>`
-                        : `<button class="btn btn-outline btn-sm" onclick="openShipStatementModal('${o.id}')">📄 實出對帳單</button>`}
+                        : `<div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button class="btn btn-subtle btn-sm text-red" onclick="openReturnAdjustModal('${o.id}')">↩️ 退貨 / 修正</button>
+                            <button class="btn btn-outline btn-sm" onclick="openShipStatementModal('${o.id}')">📄 實出對帳單</button>
+                          </div>`}
                     </div>
                   </div>
 
@@ -3283,16 +3324,21 @@
                       <div>
                         <span class="text-muted">原報價：</span><span class="mono">${qCai.toFixed(1)} 才 ($${qAmt.toLocaleString()})</span>
                         <span style="margin:0 4px;">→</span>
-                        <strong class="text-wood">實際出貨：</strong><strong class="mono text-wood">${o.totalCai.toFixed(1)} 才 ($${o.totalAmount.toLocaleString()})</strong>
+                        <strong class="text-wood">${(o.returnedTotalCai || 0) > 0 ? '淨實出' : '實際出貨'}：</strong><strong class="mono text-wood">${o.totalCai.toFixed(1)} 才 ($${o.totalAmount.toLocaleString()})</strong>
                       </div>
-                      <span class="badge ${diffCai === 0 ? 'badge-wood' : (diffCai > 0 ? 'badge-green' : 'badge-red')} mono">
-                        差異 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才 (${diffAmt >= 0 ? '+' : ''}$${diffAmt.toLocaleString()})
-                      </span>
+                      <div style="display:flex; gap:4px; flex-wrap:wrap;">
+                        ${(o.returnedTotalCai || 0) > 0 ? `<span class="badge badge-red mono">↩️ 已退貨 -${Number(o.returnedTotalCai).toFixed(1)} 才 (-$${Number(o.returnedTotalAmount || 0).toLocaleString()})</span>` : ''}
+                        <span class="badge ${diffCai === 0 ? 'badge-wood' : (diffCai > 0 ? 'badge-green' : 'badge-red')} mono">
+                          差異 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才 (${diffAmt >= 0 ? '+' : ''}$${diffAmt.toLocaleString()})
+                        </span>
+                      </div>
                     </div>
                   `}
 
                   ${ev.evaluatedItems.map(it => {
                     const itemQCai = Number(it.quotedCai ?? it.cai);
+                    const itemRetCai = Number(it.returnedCai || 0);
+                    const itemGrossShippedCai = Number((it.cai + itemRetCai).toFixed(1));
                     const itemDiff = Number((it.cai - itemQCai).toFixed(1));
                     return `
                       <div class="text-sub" style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:3px;">
@@ -3301,13 +3347,17 @@
                           <span class="mono text-xs" style="padding-left:10px;">
                             ${isPending
                               ? `預訂 ${itemQCai} 才 × $${it.price}`
-                              : `報價 ${itemQCai} 才 → <strong>實出 ${it.cai} 才</strong> (${itemDiff >= 0 ? '+' : ''}${itemDiff} 才) × $${it.price}`}
+                              : (itemRetCai > 0
+                                ? `報價 ${itemQCai} → 初出 ${itemGrossShippedCai} → <strong class="text-red">退回 -${itemRetCai}</strong> → <strong>淨實出 ${it.cai} 才</strong> × $${it.price}`
+                                : `報價 ${itemQCai} 才 → <strong>實出 ${it.cai} 才</strong> (${itemDiff >= 0 ? '+' : ''}${itemDiff} 才) × $${it.price}`)}
                           </span>
                         </div>
                         ${it.hasCost ? `<span class="mono text-xs ${it.isSettled ? 'text-green' : 'text-muted'}">${it.isSettled ? `實付匯率${it.appliedFx}` : `暫估匯率${it.appliedFx}`}</span>` : ''}
                       </div>
                     `;
                   }).join('')}
+
+                  ${o.returnReason ? `<div class="text-xs text-red" style="margin-top:4px;">↩️ 退貨備註 (${o.returnDate || ''})：${o.returnReason}</div>` : ''}
 
                   ${profitBadgeHtml}
                 </div>
@@ -3472,18 +3522,27 @@
 
       const qTotalCai = Number(ord.quotedTotalCai ?? ord.totalCai);
       const qTotalAmt = Number(ord.quotedTotalAmount ?? ord.totalAmount);
+      const retTotalCai = Number(ord.returnedTotalCai || 0);
+      const retTotalAmt = Number(ord.returnedTotalAmount || 0);
+      const grossShippedCai = Number((ord.totalCai + retTotalCai).toFixed(1));
       const diffCai = Number((ord.totalCai - qTotalCai).toFixed(1));
       const diffAmt = ord.totalAmount - qTotalAmt;
 
       const rowsHtml = ord.items.map((it, i) => {
         const qCai = Number(it.quotedCai ?? it.cai);
+        const retCai = Number(it.returnedCai || 0);
+        const grossCai = Number((it.cai + retCai).toFixed(1));
         const itemDiff = Number((it.cai - qCai).toFixed(1));
         const subActual = Math.round(it.cai * it.price);
         return `
           <tr>
             <td><strong>${i + 1}. ${it.species}</strong><br><span class="text-xs text-sub">${it.spec}</span></td>
             <td class="text-right mono text-muted">${qCai.toFixed(1)}</td>
-            <td class="text-right mono font-bold">${it.cai.toFixed(1)}<br><span class="text-xs ${itemDiff >= 0 ? 'text-green' : 'text-red'}">(${itemDiff >= 0 ? '+' : ''}${itemDiff})</span></td>
+            <td class="text-right mono font-bold">
+              ${retCai > 0
+                ? `<span class="text-muted">${grossCai.toFixed(1)}</span><br><span class="text-xs text-red">退 -${retCai.toFixed(1)}</span><br>淨 ${it.cai.toFixed(1)}`
+                : `${it.cai.toFixed(1)}<br><span class="text-xs ${itemDiff >= 0 ? 'text-green' : 'text-red'}">(${itemDiff >= 0 ? '+' : ''}${itemDiff})</span>`}
+            </td>
             <td class="text-right mono">$${it.price}</td>
             <td class="text-right mono font-bold">$${subActual.toLocaleString()}</td>
           </tr>
@@ -3503,6 +3562,7 @@
           <div class="text-right">
             <div><strong>原報價日：</strong>${ord.date}</div>
             <div><strong>實際出貨日：</strong>${ord.shipDate || ord.date}</div>
+            ${ord.returnDate ? `<div class="text-red"><strong>退貨修正日：</strong>${ord.returnDate}</div>` : ''}
           </div>
         </div>
         <table class="quote-table">
@@ -3510,20 +3570,25 @@
             <tr>
               <th>品名 / 規格</th>
               <th class="text-right">原報價</th>
-              <th class="text-right">實出才數</th>
+              <th class="text-right">淨實出才數</th>
               <th class="text-right">單價</th>
-              <th class="text-right">實出小計</th>
+              <th class="text-right">淨實出小計</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
         </table>
         <div style="text-align:right; margin-top:10px; padding-top:8px; border-top:1.5px solid var(--wood-dark);">
           <div class="text-xs text-sub">原報價總計：${qTotalCai.toFixed(1)} 才（NT$ ${qTotalAmt.toLocaleString()}）</div>
-          <div class="text-sm" style="margin-top:2px;">實際檢尺出貨總才數：<strong class="mono">${ord.totalCai.toFixed(1)} 才</strong>（差異 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）</div>
+          ${retTotalCai > 0 ? `
+            <div class="text-xs text-sub" style="margin-top:2px;">初出檢尺總才數：${grossShippedCai.toFixed(1)} 才</div>
+            <div class="text-xs text-red font-semibold" style="margin-top:2px;">↩️ 退貨扣減折讓：-${retTotalCai.toFixed(1)} 才（-NT$ ${retTotalAmt.toLocaleString()}）</div>
+          ` : ''}
+          <div class="text-sm" style="margin-top:2px;">${retTotalCai > 0 ? '退貨後淨實出總才數' : '實際檢尺出貨總才數'}：<strong class="mono">${ord.totalCai.toFixed(1)} 才</strong>（較原報價 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）</div>
           <div class="text-lg font-bold text-wood" style="margin-top:4px;">實際應收總金額 (未稅)：<span class="mono">NT$ ${ord.totalAmount.toLocaleString()}</span></div>
           <div class="text-xs text-sub">較原報價金額增減：${diffAmt >= 0 ? '+' : ''}NT$ ${diffAmt.toLocaleString()}</div>
         </div>
-        ${ord.shipNote ? `<div class="text-xs text-sub" style="margin-top:10px; background:var(--bg-subtle); padding:8px; border-radius:6px;"><strong>出貨備註：</strong>${ord.shipNote}</div>` : ''}
+        ${ord.returnReason ? `<div class="text-xs text-red" style="margin-top:8px; background:var(--danger-bg); padding:8px; border-radius:6px;"><strong>↩️ 退貨折讓說明：</strong>${ord.returnReason}</div>` : ''}
+        ${ord.shipNote ? `<div class="text-xs text-sub" style="margin-top:8px; background:var(--bg-subtle); padding:8px; border-radius:6px;"><strong>出貨備註：</strong>${ord.shipNote}</div>` : ''}
       `;
 
       openModal('modal-ship-statement');
@@ -3535,13 +3600,20 @@
 
       const qTotalCai = Number(ord.quotedTotalCai ?? ord.totalCai);
       const qTotalAmt = Number(ord.quotedTotalAmount ?? ord.totalAmount);
+      const retTotalCai = Number(ord.returnedTotalCai || 0);
+      const retTotalAmt = Number(ord.returnedTotalAmount || 0);
       const diffCai = Number((ord.totalCai - qTotalCai).toFixed(1));
       const diffAmt = ord.totalAmount - qTotalAmt;
 
       const lines = ord.items.map((it, idx) => {
         const qCai = Number(it.quotedCai ?? it.cai);
+        const retCai = Number(it.returnedCai || 0);
+        const grossCai = Number((it.cai + retCai).toFixed(1));
         const itemDiff = Number((it.cai - qCai).toFixed(1));
         const sub = Math.round(it.cai * it.price);
+        if (retCai > 0) {
+          return `${idx + 1}. ${it.species} (${it.spec})\n   報價 ${qCai}才 → 初出 ${grossCai}才 → 退貨 -${retCai}才 → 淨實出 ${it.cai}才 × $${it.price} = $${sub.toLocaleString()}`;
+        }
         return `${idx + 1}. ${it.species} (${it.spec})\n   報價 ${qCai}才 → 實出 ${it.cai}才 (${itemDiff >= 0 ? '+' : ''}${itemDiff}才) × $${it.price} = $${sub.toLocaleString()}`;
       });
 
@@ -3549,16 +3621,187 @@
         `【森匯木業｜實際出貨檢尺對帳單】`,
         `客戶：${ord.client}`,
         `原報價日：${ord.date} ｜ 實際出貨日：${ord.shipDate || ord.date}`,
+        ord.returnDate ? `退貨修正日：${ord.returnDate}` : '',
         `------------------------`,
         ...lines,
         `------------------------`,
         `原報價合計：${qTotalCai.toFixed(1)} 才 ($${qTotalAmt.toLocaleString()})`,
-        `實際出貨合計：${ord.totalCai.toFixed(1)} 才（差異 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）`,
+        retTotalCai > 0 ? `退貨折讓扣減：-${retTotalCai.toFixed(1)} 才 (-$${retTotalAmt.toLocaleString()})` : '',
+        `淨實出合計：${ord.totalCai.toFixed(1)} 才（較報價 ${diffCai >= 0 ? '+' : ''}${diffCai.toFixed(1)} 才）`,
         `實際應收總額：NT$ ${ord.totalAmount.toLocaleString()} (較報價 ${diffAmt >= 0 ? '+' : ''}$${diffAmt.toLocaleString()})`,
+        ord.returnReason ? `退貨說明：${ord.returnReason}` : '',
         ord.shipNote ? `出貨備註：${ord.shipNote}` : ''
       ].filter(Boolean).join('\n');
 
       copyStringToClipboard(text, '實際出貨對帳單文字已複製！可直接傳送 LINE 請款');
+    }
+
+    // ========================================================================
+    // RETURN / QUANTITY ADJUSTMENT FUNCTIONS (退貨回補庫存與重算帳款)
+    // ========================================================================
+    function openReturnAdjustModal(orderId) {
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      document.getElementById('ra-order-id').value = ord.id;
+      document.getElementById('ra-date').value = ord.returnDate || new Date().toISOString().slice(0, 10);
+      document.getElementById('ra-reason').value = ord.returnReason || '';
+
+      const grossCai = Number((ord.totalCai + (ord.returnedTotalCai || 0)).toFixed(1));
+      const grossAmt = ord.totalAmount + (ord.returnedTotalAmount || 0);
+
+      document.getElementById('ra-order-header').innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong class="text-base">${ord.client}</strong>
+          <span class="text-xs text-muted">出貨日：${ord.shipDate || ord.date}</span>
+        </div>
+        <div class="text-xs text-sub" style="margin-top:3px;">
+          原始實出總計：<strong class="mono">${grossCai.toFixed(1)} 才</strong> ｜ 原始實出金額：<strong class="mono">NT$ ${grossAmt.toLocaleString()}</strong>
+        </div>
+      `;
+
+      document.getElementById('ra-items-list').innerHTML = ord.items.map((it, idx) => {
+        const prevRet = Number(it.returnedCai || 0);
+        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+        const sp = it.speciesId ? state.species.find(s => s.id === it.speciesId) : null;
+        return `
+          <div class="quote-item-card" style="margin-bottom:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px;">
+              <div>
+                <strong>${idx + 1}. ${it.species}</strong>
+                <div class="text-xs text-sub">${it.spec} ｜ 單價 NT$ ${it.price}/才</div>
+                ${sp ? `<div class="text-xs text-muted">目前倉庫實體庫存：<strong class="mono">${sp.stockCai.toLocaleString()} 才</strong></div>` : ''}
+              </div>
+              <span class="badge badge-wood mono">初出 ${grossItemCai} 才</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; padding-top:8px; border-top:1px dashed var(--border-color); gap:8px;">
+              <label style="margin:0; font-size:13px; color:var(--danger-red);">累計退回才數 (上限 ${grossItemCai})：</label>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <input type="number" id="ra-ret-cai-${idx}" value="${prevRet}" min="0" max="${grossItemCai}" step="0.1"
+                  style="width:115px; padding:6px 10px; font-weight:700; border-color:var(--danger-red);"
+                  oninput="updateReturnAdjustSummary()" />
+                <span class="text-xs font-bold">才</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      updateReturnAdjustSummary();
+      openModal('modal-return-adjust');
+    }
+
+    function updateReturnAdjustSummary() {
+      const orderId = document.getElementById('ra-order-id').value;
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      let totalReturnedCai = 0;
+      let totalReturnedAmt = 0;
+      let netCai = 0;
+      let netAmt = 0;
+      let deltaStockReturn = 0;
+
+      ord.items.forEach((it, idx) => {
+        const prevRet = Number(it.returnedCai || 0);
+        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+        const inputEl = document.getElementById(`ra-ret-cai-${idx}`);
+        let retCai = inputEl ? (parseFloat(inputEl.value) || 0) : prevRet;
+        retCai = Math.max(0, Math.min(grossItemCai, retCai));
+
+        const remainingCai = Number((grossItemCai - retCai).toFixed(1));
+        totalReturnedCai += retCai;
+        totalReturnedAmt += Math.round(retCai * it.price);
+        netCai += remainingCai;
+        netAmt += Math.round(remainingCai * it.price);
+        deltaStockReturn += (retCai - prevRet);
+      });
+
+      const deltaSign = deltaStockReturn >= 0 ? '+' : '';
+      document.getElementById('ra-summary').innerHTML = `
+        <div class="result-grid">
+          <div class="result-item">
+            <label>累計退貨 / 本次庫存變動</label>
+            <div class="val mono" style="font-size:16px;">退 ${totalReturnedCai.toFixed(1)} 才 (-$${totalReturnedAmt.toLocaleString()})</div>
+            <div class="text-xs" style="color:#ffd584;">實體庫存將調整：${deltaSign}${deltaStockReturn.toFixed(1)} 才</div>
+          </div>
+          <div class="result-item">
+            <label>修正後淨實出與淨請款 (未稅)</label>
+            <div class="val mono" style="font-size:17px;">NT$ ${netAmt.toLocaleString()}</div>
+            <div class="text-xs" style="color:#ffd584;">修正後淨實出：${netCai.toFixed(1)} 才</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function submitReturnAdjustment() {
+      const orderId = document.getElementById('ra-order-id').value;
+      const ord = state.orders.find(o => o.id === orderId);
+      if (!ord) return;
+
+      const returnDate = document.getElementById('ra-date').value || new Date().toISOString().slice(0, 10);
+      const returnReason = document.getElementById('ra-reason').value.trim();
+
+      let totalReturnedCai = 0;
+      let totalReturnedAmt = 0;
+      let netCai = 0;
+      let netAmt = 0;
+      let netDeltaRestocked = 0;
+
+      for (let idx = 0; idx < ord.items.length; idx++) {
+        const it = ord.items[idx];
+        const prevRet = Number(it.returnedCai || 0);
+        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+        const val = parseFloat(document.getElementById(`ra-ret-cai-${idx}`).value);
+        if (isNaN(val) || val < 0 || val > grossItemCai) {
+          showToast(`第 ${idx + 1} 項退貨才數必須介於 0 與 ${grossItemCai} 才之間`, 'error');
+          return;
+        }
+      }
+
+      ord.items.forEach((it, idx) => {
+        const prevRet = Number(it.returnedCai || 0);
+        const grossItemCai = Number((it.cai + prevRet).toFixed(1));
+        const newRet = Number(parseFloat(document.getElementById(`ra-ret-cai-${idx}`).value).toFixed(1));
+        const deltaRestock = Number((newRet - prevRet).toFixed(1));
+        const remainingCai = Number((grossItemCai - newRet).toFixed(1));
+
+        it.returnedCai = newRet;
+        it.cai = remainingCai;
+
+        totalReturnedCai += newRet;
+        totalReturnedAmt += Math.round(newRet * it.price);
+        netCai += remainingCai;
+        netAmt += Math.round(remainingCai * it.price);
+        netDeltaRestocked += deltaRestock;
+
+        // Add newly returned Cai back to physical inventory (or deduct if return qty was reduced)
+        if (it.speciesId && deltaRestock !== 0) {
+          const sp = state.species.find(s => s.id === it.speciesId);
+          if (sp) {
+            sp.stockCai = Math.max(0, Math.round((sp.stockCai + deltaRestock) * 10) / 10);
+          }
+        }
+      });
+
+      ord.returnedTotalCai = Number(totalReturnedCai.toFixed(1));
+      ord.returnedTotalAmount = totalReturnedAmt;
+      ord.totalCai = Number(netCai.toFixed(1));
+      ord.totalAmount = netAmt;
+      ord.returnDate = ord.returnedTotalCai > 0 ? returnDate : null;
+      ord.returnReason = ord.returnedTotalCai > 0 ? returnReason : '';
+
+      saveState();
+      updateLowStockIndicators();
+      renderInventory();
+      renderClientHistory();
+      closeModal('modal-return-adjust');
+
+      const restockMsg = netDeltaRestocked >= 0
+        ? `並回補 ${netDeltaRestocked.toFixed(1)} 才至實體庫存`
+        : `並從實體庫存扣除 ${Math.abs(netDeltaRestocked).toFixed(1)} 才`;
+      showToast(`已完成退貨折讓修正，${restockMsg}！`, 'success');
+      openShipStatementModal(ord.id);
     }
 
     function quickRequoteClient(clientName) {
