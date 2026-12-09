@@ -1022,7 +1022,11 @@
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">🪵 進口板材樹種與 L/C 批次庫存</h2>
-          <button class="btn btn-primary btn-sm" onclick="openSpeciesModal()">+ 新增樹種</button>
+          <div style="display:flex; gap:5px; flex-wrap:wrap; justify-content:flex-end;">
+            <button class="btn btn-outline btn-sm" onclick="openSupplierModal()">🏢 供應商</button>
+            <button class="btn btn-outline btn-sm" onclick="openRfqModal()">📄 詢價單</button>
+            <button class="btn btn-primary btn-sm" onclick="openSpeciesModal()">+ 新增樹種</button>
+          </div>
         </div>
 
         <!-- Batch Naming & Filing Guideline Banner -->
@@ -1352,7 +1356,10 @@
           </div>
           <div class="form-group">
             <label>預設國外供應商（詢價單自動分組）</label>
-            <select id="sp-supplier"></select>
+            <div style="display:flex; gap:4px;">
+              <select id="sp-supplier"></select>
+              <button type="button" class="btn btn-outline btn-sm" onclick="openSupplierModal()">管理</button>
+            </div>
           </div>
           <div class="form-group">
             <label>等級與規格 *</label>
@@ -3048,7 +3055,10 @@
     function fillSupplierSelect(id, sel) { document.getElementById(id).innerHTML = supplierOptions(sel || ''); }
 
     function openSupplierModal() { renderSupplierList(); openModal('supplier-modal'); }
-    function closeSupplierModal() { closeModal('supplier-modal'); if (document.getElementById('rfq-modal').classList.contains('open')) renderRfqContent(); }
+    function closeSupplierModal() {
+      closeModal('supplier-modal');
+      const spSel = document.getElementById('sp-supplier');
+      if (spSel && document.getElementById('species-modal').classList.contains('open')) fillSupplierSelect('sp-supplier', spSel.value); if (document.getElementById('rfq-modal').classList.contains('open')) renderRfqContent(); }
     function renderSupplierList() {
       const list = getSuppliers();
       document.getElementById('supplier-list').innerHTML = list.length ? list.map((x, i) => `
