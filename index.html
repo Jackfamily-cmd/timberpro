@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>木材進口商報價與庫存管理系統</title>
   <style>
     :root {
@@ -874,12 +874,13 @@
       <div class="header-actions">
         <button class="btn-ghost-light" onclick="exportBackupJson()">備份</button>
         <button class="btn-ghost-light" onclick="triggerImportJson()">還原</button>
+        <button class="btn-ghost-light" onclick="clearAllData()">清空</button>
         <input type="file" id="import-json-input" accept=".json" style="display:none" onchange="handleImportJson(event)" />
       </div>
     </div>
 
     <div class="fx-strip">
-      <span class="fx-pill">USD現賣: <strong id="hdr-fx-spot">32.65</strong></span>
+      <span class="fx-pill">USD即期賣出: <strong id="hdr-fx-spot">32.65</strong></span>
       <span class="fx-pill">半年均價: <strong id="hdr-fx-avg">32.38</strong></span>
       <span class="fx-pill" style="color:#ffd993;">L/C預估還款: <strong id="hdr-fx-est">33.05</strong></span>
     </div>
@@ -910,13 +911,18 @@
         </div>
 
         <div class="form-group">
+          <label>聯絡窗口 / 電話（選填，會顯示於報價單與對帳單）</label>
+          <input type="text" id="q-contact" placeholder="例：王經理 0912-345-678" />
+        </div>
+
+        <div class="form-group">
           <label>內部成本毛利試算基準（客戶報價單自動隱藏）</label>
           <div class="segment-group">
             <button type="button" class="segment-btn active" id="fx-mode-lc" onclick="setQuoteFxMode('lc')">
               L/C 批次基準 (含息與預估還款)
             </button>
             <button type="button" class="segment-btn" id="fx-mode-spot" onclick="setQuoteFxMode('spot')">
-              僅以今日現賣 (<span id="btn-spot-val">32.65</span>)
+              僅以今日即期賣出 (<span id="btn-spot-val">32.65</span>)
             </button>
           </div>
         </div>
@@ -1167,19 +1173,24 @@
     <section id="tab-fx" class="tab-panel">
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">💱 美元現金賣出匯率與 180 天 L/C 基準</h2>
+          <h2 class="card-title">💱 美元即期賣出匯率與 180 天 L/C 基準</h2>
           <button class="btn btn-outline btn-sm" onclick="tryFetchLiveFx()">🔄 嘗試抓取線上匯率</button>
         </div>
 
         <div class="form-grid">
           <div class="form-group">
-            <label>台銀現金賣出匯率 (USD → TWD)</label>
+            <label>台銀即期賣出匯率 (USD → TWD)</label>
             <input type="number" id="fx-spot-input" step="0.01" value="32.65" />
           </div>
           <div class="form-group">
             <label>6 個月 L/C 匯率風險緩衝 (+元)</label>
             <input type="number" id="fx-buffer-input" step="0.05" value="0.40" />
           </div>
+        </div>
+
+        <div class="form-group">
+          <label>線上中價 → 台銀即期賣出 加價 (元)（僅用於「抓取線上匯率」推算）</label>
+          <input type="number" id="fx-spread-input" step="0.01" value="0.05" />
         </div>
 
         <button class="btn btn-primary btn-block" onclick="saveManualFx()">💾 儲存並更新全系統匯率基準</button>
@@ -1198,13 +1209,23 @@
             <span id="fx-card-est" class="text-warn">33.05</span>
           </div>
           <div class="text-xs text-muted mt-2">
-            公式：max(今日現金賣出匯率, 近半年平均匯率) + 6 個月匯率風險緩衝。未到期開狀批次將自動採用此基準保護毛利。
+            公式：max(今日即期賣出匯率, 近半年平均匯率) + 6 個月匯率風險緩衝。未到期開狀批次將自動採用此基準保護毛利。
           </div>
         </div>
 
         <div class="mt-3">
-          <strong class="text-sm text-wood">📊 最近 6 個月美元現金賣出均價趨勢</strong>
+          <strong class="text-sm text-wood">📊 最近 6 個月美元即期賣出均價趨勢</strong>
           <div id="fx-bar-chart" class="fx-chart"></div>
+          <div class="text-xs text-muted" style="margin:10px 0 6px;">✏️ 可修正各月實際均價（影響「半年均價」與 L/C 預估還款匯率）：</div>
+          <div id="fx-history-editor"></div>
+          <button class="btn btn-gold btn-block mt-2" onclick="fetchBotHistory()">🏦 從台灣銀行更新歷史匯率（即期賣出月均價）</button>
+          <div id="fx-paste-box" style="display:none; margin-top:8px;">
+            <div class="text-xs text-muted" style="margin-bottom:4px;">瀏覽器無法直接連線時：開啟
+              <a href="https://rate.bot.com.tw/xrt/quote/l6m/USD/spot" target="_blank" rel="noopener">台銀美金歷史牌告</a>，
+              全選表格複製後貼到下方，再按「解析並匯入」。</div>
+            <textarea id="fx-paste" rows="5" class="mono text-xs" placeholder="貼上掛牌日期、現金/即期匯率的表格內容（系統取「即期賣出」）"></textarea>
+            <button class="btn btn-primary btn-block mt-2" onclick="importPastedBotRates()">解析並匯入</button>
+          </div>
         </div>
       </div>
     </section>
@@ -1554,15 +1575,57 @@
     const STORAGE_KEY = 'timber_importer_sys_v4';
     const BF_TO_CAI_EXACT = 0.8482;
 
-    function getTodayStr() {
-      const d = new Date();
-      return d.toISOString().split('T')[0];
+    function fmtLocalDate(d) {
+      const p = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
     }
-
+    function getTodayStr() { return fmtLocalDate(new Date()); }
     function addDaysStr(baseDateStr, days) {
-      const d = baseDateStr ? new Date(baseDateStr) : new Date();
+      const d = baseDateStr ? new Date(baseDateStr + 'T00:00:00') : new Date();
       d.setDate(d.getDate() + days);
-      return d.toISOString().split('T')[0];
+      return fmtLocalDate(d);
+    }
+    // 防止 HTML 注入：輸入欄位與還原資料一律移除 < >
+    function clean(v) { return String(v ?? '').replace(/[<>]/g, ''); }
+    function escAttr(v) { return String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
+    function sanitizeDeep(v) {
+      if (typeof v === 'string') return clean(v);
+      if (Array.isArray(v)) return v.map(sanitizeDeep);
+      if (v && typeof v === 'object') { const o = {}; for (const k in v) o[k] = sanitizeDeep(v[k]); return o; }
+      return v;
+    }
+    function csvCell(v) {
+      let t = String(v ?? '');
+      if (/^[=+\-@]/.test(t)) t = "'" + t;
+      return '"' + t.replace(/"/g, '""') + '"';
+    }
+    let currentQuoteNo = null;
+    function getQuoteNo(date) {
+      const ymd = date.replace(/-/g, '');
+      if (currentQuoteNo && currentQuoteNo.includes(ymd)) return currentQuoteNo;
+      const n = appState.orders.filter(o => (o.quoteNo || '').includes(ymd)).length + 1;
+      currentQuoteNo = 'QT-' + ymd + '-' + String(n).padStart(3, '0');
+      return currentQuoteNo;
+    }
+    // 低庫存以「可用淨庫存（實體 − 待出貨預訂）」判斷
+    function isLowStock(sp) { return getAvailableNetStock(sp) <= Number(sp.minStockCai || 0); }
+    function rollFxHistory() {
+      const h = appState.fx.history6m = appState.fx.history6m || [];
+      const now = new Date(), cur = now.getFullYear() * 12 + now.getMonth();
+      if (!h.length) h.push({ month: (now.getMonth() + 1) + '月', rate: Number(appState.fx.spotSell), ym: cur });
+      h.forEach((e, i) => { if (typeof e.ym !== 'number') e.ym = cur - (h.length - 1 - i); });
+      let last = h[h.length - 1];
+      while (last.ym < cur) {
+        const ym = last.ym + 1;
+        last = { month: ((ym % 12) + 1) + '月', rate: Number(appState.fx.spotSell), ym };
+        h.push(last);
+      }
+      while (h.length > 6) h.shift();
+    }
+    function clearAllData() {
+      if (!confirm('將清空所有樹種與訂單（含範例資料），匯率設定會保留。\n建議先按「備份」。確定清空嗎？')) return;
+      appState = { fx: appState.fx, species: [], orders: [], lastBackup: appState.lastBackup };
+      saveState(); quoteDraftItems = []; initApp(); showToast('已清空資料');
     }
 
     // ---- Modal 7: Actual Shipment Statement (對齊 V6 對帳單格式並支援 5% 營業稅勾選) ----
@@ -1645,6 +1708,7 @@
             </div>
             <div style="text-align:right;">
               <div><strong>原報價日：</strong>${ord.date}</div>
+              ${ord.quoteNo ? `<div><strong>報價單號：</strong>${ord.quoteNo}</div>` : ''}
               <div><strong>實際出貨日：</strong>${ord.shipDate || ord.date}</div>
               ${ord.returnDate ? `<div class="text-danger"><strong>退貨修正日：</strong>${ord.returnDate}</div>` : ''}
             </div>
@@ -1961,7 +2025,7 @@
         if (!parsed.fx || !Array.isArray(parsed.species) || !Array.isArray(parsed.orders)) {
           return getDefaultState();
         }
-        return parsed;
+        return sanitizeDeep(parsed);
       } catch (e) {
         return getDefaultState();
       }
@@ -2041,8 +2105,16 @@
       return Math.round(reserved * 10) / 10;
     }
 
-    function getAvailableNetStock(sp) {
-      const reserved = getReservedCaiForSpecies(sp.id);
+    function getDraftReservedCai(speciesId) {
+      let r = 0;
+      quoteDraftItems.forEach(it => (it.allocations || []).forEach(al => {
+        if (al.speciesId === speciesId) r += Number(al.quotedCai || 0);
+      }));
+      return r;
+    }
+
+    function getAvailableNetStock(sp, includeDraft = false) {
+      const reserved = getReservedCaiForSpecies(sp.id) + (includeDraft ? getDraftReservedCai(sp.id) : 0);
       return Math.max(0, Math.round((Number(sp.stockCai || 0) - reserved) * 10) / 10);
     }
 
@@ -2066,7 +2138,7 @@
     }
 
     function updateLowStockIndicators() {
-      const lowList = appState.species.filter(sp => Number(sp.stockCai) <= Number(sp.minStockCai || 0));
+      const lowList = appState.species.filter(sp => isLowStock(sp));
       const badge = document.getElementById('nav-low-badge');
       const banner = document.getElementById('low-stock-alert-banner');
       const countText = document.getElementById('low-stock-count-text');
@@ -2112,6 +2184,8 @@
       switchTab('tab-quote', navBtn);
       const clientInput = document.getElementById('q-client');
       if (clientInput) clientInput.value = clientName;
+      const lastO = appState.orders.find(o => o.client === clientName && o.contact);
+      document.getElementById('q-contact').value = lastO ? lastO.contact : '';
       showToast(`已帶入「${clientName}」客戶資料`);
     }
 
@@ -2119,7 +2193,7 @@
       const dl = document.getElementById('client-datalist');
       if (!dl) return;
       const names = [...new Set(appState.orders.map(o => o.client).filter(Boolean))];
-      dl.innerHTML = names.map(n => `<option value="${n}"></option>`).join('');
+      dl.innerHTML = names.map(n => `<option value="${escAttr(n)}"></option>`).join('');
     }
 
     function switchTab(tabId, btnEl) {
@@ -2160,7 +2234,7 @@
         return;
       }
       container.innerHTML = appState.species.map(sp => {
-        const net = getAvailableNetStock(sp);
+        const net = getAvailableNetStock(sp, true);
         const reserved = getReservedCaiForSpecies(sp.id);
         const unitCost = computeSpeciesUnitCostTwd(sp, quoteFxMode);
         const lcTag = sp.lcStatus === 'settled'
@@ -2193,17 +2267,29 @@
       document.getElementById('qi-spec').value = sp.spec;
       document.getElementById('qi-price').value = sp.sellTwd;
       document.getElementById('qi-cost-usd').value = (Number(sp.costMbf || 0) / 1000).toFixed(2);
-      const net = getAvailableNetStock(sp);
+      const net = getAvailableNetStock(sp, true);
       document.getElementById('qi-stock-hint').innerHTML =
         `已選批次：<strong>${sp.name}</strong>（可用淨庫存 <strong>${net} 才</strong>）。若報價才數超過 ${net} 才，系統將自動搜尋同規格其他櫃別跨櫃湊貨。`;
       closeModal('quick-pick-modal');
     }
 
-    function buildCrossBatchAllocations(primarySp, totalReqCai, fallbackUnitCostTwd) {
+    function buildCrossBatchAllocations(sp, cai, fb) {
+      const al = _buildAllocRaw(sp, cai, fb);
+      if (sp) {
+        const base = stripBatchTag(sp.name), spec = (sp.spec || '').trim();
+        const avail = appState.species
+          .filter(x => x.id === sp.id || (stripBatchTag(x.name) === base && (x.spec || '').trim() === spec))
+          .reduce((a, x) => a + getAvailableNetStock(x, true), 0);
+        al.shortage = Math.max(0, Math.round((cai - avail) * 10) / 10);
+      }
+      return al;
+    }
+
+    function _buildAllocRaw(primarySp, totalReqCai, fallbackUnitCostTwd) {
       if (!primarySp) {
         return [{
           speciesId: null,
-          batchName: document.getElementById('qi-name').value.trim(),
+          batchName: clean(document.getElementById('qi-name').value.trim()),
           quotedCai: totalReqCai,
           actualCai: totalReqCai,
           returnedCai: 0,
@@ -2212,7 +2298,7 @@
         }];
       }
 
-      const primaryNet = getAvailableNetStock(primarySp);
+      const primaryNet = getAvailableNetStock(primarySp, true);
       if (totalReqCai <= primaryNet || primaryNet <= 0) {
         return [{
           speciesId: primarySp.id,
@@ -2246,12 +2332,12 @@
         s.id !== primarySp.id &&
         stripBatchTag(s.name) === baseTitle &&
         (s.spec || '').trim() === targetSpec &&
-        getAvailableNetStock(s) > 0
+        getAvailableNetStock(s, true) > 0
       );
 
       for (const sib of siblingBatches) {
         if (remaining <= 0) break;
-        const sibNet = getAvailableNetStock(sib);
+        const sibNet = getAvailableNetStock(sib, true);
         const take = Math.min(remaining, sibNet);
         allocations.push({
           speciesId: sib.id,
@@ -2275,8 +2361,8 @@
 
     function addQuoteItem() {
       const spId = document.getElementById('qi-species-id').value;
-      const rawName = document.getElementById('qi-name').value.trim();
-      const spec = document.getElementById('qi-spec').value.trim();
+      const rawName = clean(document.getElementById('qi-name').value.trim());
+      const spec = clean(document.getElementById('qi-spec').value.trim());
       const cai = parseFloat(document.getElementById('qi-cai').value);
       const price = parseFloat(document.getElementById('qi-price').value);
       const costUsd = parseFloat(document.getElementById('qi-cost-usd').value) || 0;
@@ -2312,7 +2398,9 @@
         allocations: allocations
       });
 
-      if (allocations.length > 1) {
+      if (allocations.shortage > 0) {
+        showToast(`⚠️ 同規格全部批次可用庫存仍短缺 ${allocations.shortage} 才（已加入報價，請確認補貨）`);
+      } else if (allocations.length > 1) {
         showToast(`單櫃庫存不足，已自動跨 ${allocations.length} 櫃拆批出庫！`);
       } else {
         showToast('已加入報價明細');
@@ -2336,6 +2424,8 @@
 
     function clearQuoteForm() {
       document.getElementById('q-client').value = '';
+      document.getElementById('q-contact').value = '';
+      currentQuoteNo = null;
       quoteDraftItems = [];
       renderQuoteItems();
       showToast('已清空報價表單');
@@ -2416,9 +2506,9 @@
         showToast('請先加入至少一筆報價品項');
         return;
       }
-      const client = document.getElementById('q-client').value.trim() || '貴寶號';
+      const client = clean(document.getElementById('q-client').value.trim()) || '貴寶號';
       const date = document.getElementById('q-date').value || getTodayStr();
-      const quoteNo = 'QT-' + date.replace(/-/g, '') + '-' + String(Math.floor(100 + Math.random() * 900));
+      const quoteNo = getQuoteNo(date);
       let grandTotal = 0;
       let totalCai = 0;
 
@@ -2466,7 +2556,7 @@
           <div class="a4-meta-grid">
             <div><strong>客戶名稱：</strong><span contenteditable="true">${client}</span></div>
             <div><strong>報價單號：</strong><span contenteditable="true">${quoteNo}</span></div>
-            <div><strong>聯絡窗口 / 電話：</strong><span contenteditable="true">採購部 先生/小姐</span></div>
+            <div><strong>聯絡窗口 / 電話：</strong><span contenteditable="true">${clean(document.getElementById('q-contact').value.trim()) || '採購部 先生/小姐'}</span></div>
             <div><strong>報價日期：</strong><span>${date}</span></div>
             <div><strong>交貨方式：</strong><span contenteditable="true">倉庫自提 / 貨運回頭車另計</span></div>
             <div><strong>有效期限：</strong><span contenteditable="true">自報價日起 7 日內有效</span></div>
@@ -2576,7 +2666,7 @@
     }
 
     function copyQuoteText() {
-      const client = document.getElementById('q-client').value.trim() || '貴寶號';
+      const client = clean(document.getElementById('q-client').value.trim()) || '貴寶號';
       const date = document.getElementById('q-date').value || getTodayStr();
       let grandTotal = 0;
       let totalCai = 0;
@@ -2603,7 +2693,7 @@
     }
 
     function createOrderRecord(orderStatus) {
-      const client = document.getElementById('q-client').value.trim();
+      const client = clean(document.getElementById('q-client').value.trim());
       const date = document.getElementById('q-date').value || getTodayStr();
       if (!client) {
         showToast('請輸入客戶 / 木材行名稱');
@@ -2616,6 +2706,16 @@
 
       let totalCai = 0;
       let totalAmount = 0;
+      if (orderStatus === 'shipped') {
+        const need = {};
+        quoteDraftItems.forEach(it => (it.allocations || []).forEach(al => {
+          if (al.speciesId) need[al.speciesId] = (need[al.speciesId] || 0) + Number(al.quotedCai);
+        }));
+        const shortList = Object.keys(need).map(id => appState.species.find(x => x.id === id))
+          .filter(x => x && need[x.id] > Number(x.stockCai));
+        if (shortList.length && !confirm('以下批次實體庫存不足，出貨後庫存將歸零：\n' +
+          shortList.map(x => `${x.name}（庫存 ${x.stockCai} 才 / 需 ${need[x.id]} 才）`).join('\n') + '\n仍要繼續出貨嗎？')) return;
+      }
       const clonedItems = JSON.parse(JSON.stringify(quoteDraftItems));
 
       clonedItems.forEach(it => {
@@ -2634,6 +2734,8 @@
       const newOrder = {
         id: 'ord-' + Date.now(),
         client: client,
+        contact: clean(document.getElementById('q-contact').value.trim()),
+        quoteNo: getQuoteNo(date),
         date: date,
         shipDate: orderStatus === 'shipped' ? date : null,
         status: orderStatus,
@@ -2653,6 +2755,8 @@
       updatePendingOrderIndicators();
 
       quoteDraftItems = [];
+      currentQuoteNo = null;
+      document.getElementById('q-contact').value = '';
       renderQuoteItems();
       renderInventory();
 
@@ -2684,14 +2788,14 @@
           (sp.origin || '').toLowerCase().includes(keyword) ||
           (sp.spec || '').toLowerCase().includes(keyword);
         if (!matchText) return false;
-        if (filter === 'low') return Number(sp.stockCai) <= Number(sp.minStockCai || 0);
+        if (filter === 'low') return isLowStock(sp);
         if (filter === 'lc_pending') return sp.lcStatus !== 'settled';
         return true;
       });
 
       list.sort((a, b) => {
-        const aLow = Number(a.stockCai) <= Number(a.minStockCai || 0) ? 0 : 1;
-        const bLow = Number(b.stockCai) <= Number(b.minStockCai || 0) ? 0 : 1;
+        const aLow = isLowStock(a) ? 0 : 1;
+        const bLow = isLowStock(b) ? 0 : 1;
         return aLow - bLow;
       });
 
@@ -2701,7 +2805,7 @@
       }
 
       container.innerHTML = list.map(sp => {
-        const isLow = Number(sp.stockCai) <= Number(sp.minStockCai || 0);
+        const isLow = isLowStock(sp);
         const reserved = getReservedCaiForSpecies(sp.id);
         const netStock = getAvailableNetStock(sp);
         const unitCost = computeSpeciesUnitCostTwd(sp, 'lc');
@@ -2767,6 +2871,10 @@
     }
 
     function deleteSpecies(spId) {
+      const spDel = appState.species.find(s => s.id === spId);
+      if (!spDel) return;
+      const pend = getReservedCaiForSpecies(spId);
+      if (!confirm(`確定刪除「${spDel.name}」？` + (pend > 0 ? `\n⚠️ 此批次仍有待出貨預訂 ${pend} 才，刪除後該預訂單將失去庫存與成本連結。` : ''))) return;
       appState.species = appState.species.filter(s => s.id !== spId);
       saveState();
       updateLowStockIndicators();
@@ -2875,10 +2983,10 @@
 
     function saveSpecies() {
       const id = document.getElementById('sp-id').value;
-      const name = document.getElementById('sp-name').value.trim();
-      const enName = document.getElementById('sp-en-name').value.trim();
-      const origin = document.getElementById('sp-origin').value.trim();
-      const spec = document.getElementById('sp-spec').value.trim();
+      const name = clean(document.getElementById('sp-name').value.trim());
+      const enName = clean(document.getElementById('sp-en-name').value.trim());
+      const origin = clean(document.getElementById('sp-origin').value.trim());
+      const spec = clean(document.getElementById('sp-spec').value.trim());
       const costMbf = parseFloat(document.getElementById('sp-cost-mbf').value);
       const miscTwd = parseFloat(document.getElementById('sp-misc-twd').value) || 0;
       const sellTwd = parseFloat(document.getElementById('sp-sell-twd').value);
@@ -2889,7 +2997,7 @@
       const lcRatePct = parseFloat(document.getElementById('sp-lc-rate').value) || 0;
       const lcDueDate = document.getElementById('sp-lc-due').value;
 
-      if (!name || !enName || !spec || isNaN(costMbf) || isNaN(sellTwd) || isNaN(stockCai)) {
+      if (!name || !enName || !spec || isNaN(costMbf) || isNaN(sellTwd) || isNaN(stockCai) || costMbf <= 0 || sellTwd <= 0 || stockCai < 0) {
         showToast('請填寫所有必填 (*) 欄位');
         return;
       }
@@ -2932,7 +3040,7 @@
 
     // ==================== LOW STOCK FOREIGN SUPPLIER RFQ (MATCHING index_V5 MODE) ====================
     function openRfqModal() {
-      let lowList = appState.species.filter(sp => Number(sp.stockCai) <= Number(sp.minStockCai || 0));
+      let lowList = appState.species.filter(sp => isLowStock(sp));
       if (lowList.length === 0) {
         lowList = appState.species.slice(0, 2);
         showToast('目前無低庫存項目，已帶入主力樹種供預先詢價');
@@ -2960,8 +3068,8 @@
     }
 
     function renderRfqContent() {
-      const supplier = document.getElementById('rfq-supplier').value.trim() || 'Valued Supplier';
-      const terms = document.getElementById('rfq-terms').value.trim() || 'CIF Taichung Port, Taiwan';
+      const supplier = clean(document.getElementById('rfq-supplier').value.trim()) || 'Valued Supplier';
+      const terms = clean(document.getElementById('rfq-terms').value.trim()) || 'CIF Taichung Port, Taiwan';
       const today = getTodayStr();
 
       document.getElementById('rfq-items-summary').innerHTML = currentRfqList.map((item, idx) => `
@@ -3065,10 +3173,10 @@
     function downloadRfqCsv() {
       const headers = ['Chinese Name', 'English Name', 'Origin', 'Spec', 'Current Stock (Cai)', 'Threshold (Cai)', 'Order Qty (BF)', 'Order Qty (MBF)', 'Ref Cost (USD/MBF)'];
       const rows = currentRfqList.map(it => [
-        `"${it.cleanName}"`,
-        `"${it.enName}"`,
-        `"${it.origin || ''}"`,
-        `"${it.spec}"`,
+        csvCell(it.cleanName),
+        csvCell(it.enName),
+        csvCell(it.origin || ''),
+        csvCell(it.spec),
         it.stockCai,
         it.minStockCai,
         it.suggestBf,
@@ -3177,6 +3285,8 @@
     function renderFxDashboard() {
       document.getElementById('fx-spot-input').value = appState.fx.spotSell;
       document.getElementById('fx-buffer-input').value = appState.fx.buffer;
+      document.getElementById('fx-spread-input').value = appState.fx.spread ?? 0.05;
+      renderFxHistoryEditor();
       refreshGlobalFxDisplays();
 
       const arr = appState.fx.history6m || [];
@@ -3199,15 +3309,102 @@
       }).join('');
     }
 
+    // 解析台銀歷史牌告：每列「日期 幣別 現金買入 即期賣出 即期買入 即期賣出」，取即期賣出
+    function parseBotRates(text) {
+      const days = {};
+      String(text).split(/\n/).forEach(line => {
+        if (/\d{1,2}:\d{2}/.test(line)) return;
+        const m = line.match(/(\d{4})[\/-](\d{2})[\/-](\d{2})(.*)$/);
+        if (!m) return;
+        const nums = (m[4].replace(/\(USD\)/g, '').match(/\d+(?:\.\d+)?/g) || []).map(Number);
+        if (nums.length >= 4 && nums[3] > 10) days[`${m[1]}-${m[2]}-${m[3]}`] = nums[3];
+      });
+      return days;
+    }
+
+    function applyBotRates(days) {
+      const dates = Object.keys(days).sort();
+      if (!dates.length) { showToast('找不到可辨識的匯率資料'); return false; }
+      const g = {};
+      dates.forEach(d => { (g[d.slice(0, 7)] = g[d.slice(0, 7)] || []).push(days[d]); });
+      if (Object.keys(g).length > 1 && dates[0].slice(8) > '05') delete g[dates[0].slice(0, 7)]; // 資料起點在月中的不完整月份不採用
+      const h = appState.fx.history6m || [];
+      Object.keys(g).forEach(k => {
+        const [y, mo] = k.split('-').map(Number), ym = y * 12 + mo - 1;
+        const avg = Math.round(g[k].reduce((a, b) => a + b, 0) / g[k].length * 100) / 100;
+        const e = h.find(x => x.ym === ym);
+        if (e) e.rate = avg; else h.push({ month: mo + '月', rate: avg, ym });
+      });
+      h.sort((a, b) => a.ym - b.ym);
+      appState.fx.history6m = h;
+      const last = dates[dates.length - 1];
+      const fresh = (new Date(getTodayStr()) - new Date(last)) / 86400000 <= 10;
+      if (fresh) appState.fx.spotSell = days[last];
+      rollFxHistory();
+      saveState();
+      refreshGlobalFxDisplays();
+      renderFxDashboard();
+      renderQuoteItems();
+      renderInventory();
+      showToast(`已更新 ${Object.keys(g).length} 個月均價` + (fresh ? `，即期賣出匯率更新為 ${days[last]}（${last}）` : '（資料不是最近 10 天，未更動即期賣出匯率）'));
+      return true;
+    }
+
+    async function fetchBotHistory() {
+      showToast('正在連線台灣銀行…');
+      try {
+        const res = await fetch('https://rate.bot.com.tw/xrt/quote/l6m/USD/spot?Lang=zh-TW');
+        const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+        const text = [...doc.querySelectorAll('tr')].map(tr => [...tr.children].map(c => c.textContent.trim()).join(' ')).join('\n');
+        const days = parseBotRates(text);
+        if (!Object.keys(days).length) throw new Error('parse');
+        applyBotRates(days);
+      } catch (e) {
+        document.getElementById('fx-paste-box').style.display = 'block';
+        showToast('瀏覽器無法直接連線台銀（跨網域限制），請改用貼上方式匯入');
+      }
+    }
+
+    function importPastedBotRates() {
+      if (applyBotRates(parseBotRates(document.getElementById('fx-paste').value))) {
+        document.getElementById('fx-paste').value = '';
+        document.getElementById('fx-paste-box').style.display = 'none';
+      }
+    }
+
+    function renderFxHistoryEditor() {
+      const el = document.getElementById('fx-history-editor');
+      if (!el) return;
+      el.innerHTML = (appState.fx.history6m || []).map((x, i) => `
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:6px;">
+          <span class="text-sm" style="width:44px;">${x.month}</span>
+          <input type="number" step="0.01" value="${Number(x.rate).toFixed(2)}" onchange="updateFxHistory(${i}, this.value)" />
+        </div>`).join('');
+    }
+
+    function updateFxHistory(i, v) {
+      const r = parseFloat(v);
+      if (isNaN(r) || r <= 0) { showToast('請輸入有效匯率'); renderFxHistoryEditor(); return; }
+      appState.fx.history6m[i].rate = Math.round(r * 100) / 100;
+      saveState();
+      refreshGlobalFxDisplays();
+      renderFxDashboard();
+      renderQuoteItems();
+      renderInventory();
+      showToast(`已更新 ${appState.fx.history6m[i].month} 均價為 ${appState.fx.history6m[i].rate.toFixed(2)}`);
+    }
+
     function saveManualFx() {
       const spot = parseFloat(document.getElementById('fx-spot-input').value);
       const buf = parseFloat(document.getElementById('fx-buffer-input').value);
+      const spread = parseFloat(document.getElementById('fx-spread-input').value);
       if (isNaN(spot) || spot <= 0 || isNaN(buf)) {
         showToast('請輸入有效的匯率與緩衝數值');
         return;
       }
       appState.fx.spotSell = Math.round(spot * 100) / 100;
       appState.fx.buffer = Math.round(buf * 100) / 100;
+      appState.fx.spread = isNaN(spread) || spread < 0 ? 0.05 : Math.round(spread * 100) / 100;
       if (appState.fx.history6m.length) {
         appState.fx.history6m[appState.fx.history6m.length - 1].rate = appState.fx.spotSell;
       }
@@ -3216,7 +3413,7 @@
       renderFxDashboard();
       renderQuoteItems();
       renderInventory();
-      showToast('已更新全系統現金賣出匯率與 180 天 L/C 預估基準');
+      showToast('已更新全系統即期賣出匯率與 180 天 L/C 預估基準');
     }
 
     async function tryFetchLiveFx() {
@@ -3225,10 +3422,10 @@
         const res = await fetch('https://open.er-api.com/v6/latest/USD');
         const data = await res.json();
         if (data && data.rates && data.rates.TWD) {
-          const estBankSell = Math.round((Number(data.rates.TWD) + 0.35) * 100) / 100;
+          const estBankSell = Math.round((Number(data.rates.TWD) + (parseFloat(document.getElementById('fx-spread-input').value) || 0)) * 100) / 100;
           document.getElementById('fx-spot-input').value = estBankSell;
           saveManualFx();
-          showToast(`已抓取並推算台銀現賣參考價：${estBankSell}`);
+          showToast(`已抓取線上中價並加價推算即期賣出參考價：${estBankSell}（非台銀牌告，請核對後再儲存）`);
         } else {
           showToast('無法取得即時報價，請手動輸入牌告匯率');
         }
@@ -3446,7 +3643,7 @@
                 </div>
                 <div class="text-xs text-muted">常購樹種：${[...speciesSet].join('、')}</div>
               </div>
-              <button class="btn btn-gold btn-sm" onclick="quickRequoteClient('${clientName.replace(/'/g, "\\'")}')">再次報價</button>
+              <button class="btn btn-gold btn-sm" data-client="${escAttr(clientName)}" onclick="quickRequoteClient(this.dataset.client)">再次報價</button>
             </div>
 
             ${visibleOrders.map(o => {
@@ -3551,6 +3748,9 @@
     }
 
     function deleteOrder(orderId) {
+      const oDel = appState.orders.find(x => x.id === orderId);
+      if (!oDel) return;
+      if (!confirm(`確定刪除「${oDel.client}」${oDel.date} 的訂單？` + (oDel.status === 'shipped' ? '\n注意：已出貨訂單刪除後不會回補庫存（需回補請先用「退貨 / 修正」）。' : ''))) return;
       appState.orders = appState.orders.filter(o => o.id !== orderId);
       saveState();
       updatePendingOrderIndicators();
@@ -3647,6 +3847,19 @@
       const shipDate = document.getElementById('sv-ship-date').value || getTodayStr();
       const ord = appState.orders.find(o => o.id === orderId);
       if (!ord) return;
+      const need = {};
+      (ord.items || []).forEach((it, idx) => {
+        const als = Array.isArray(it.allocations) && it.allocations.length ? it.allocations : null;
+        if (als && als.length > 1) {
+          als.forEach((al, a) => { need[al.speciesId] = (need[al.speciesId] || 0) + (parseFloat(document.getElementById(`sv-alloc-cai-${idx}-${a}`).value) || 0); });
+        } else {
+          const id = als ? als[0].speciesId : it.speciesId;
+          if (id) need[id] = (need[id] || 0) + (parseFloat(document.getElementById(`sv-cai-${idx}`).value) || 0);
+        }
+      });
+      const shortL = Object.keys(need).map(id => appState.species.find(x => x.id === id)).filter(x => x && need[x.id] > Number(x.stockCai));
+      if (shortL.length && !confirm('實出才數超過實體庫存，核銷後庫存將歸零：\n' +
+        shortL.map(x => `${x.name}（庫存 ${x.stockCai} 才 / 實出 ${need[x.id]} 才）`).join('\n') + '\n請確認檢尺數字，仍要繼續嗎？')) return;
 
       let totalActualCai = 0;
       let totalActualAmount = 0;
@@ -3784,7 +3997,7 @@
     function submitReturnAdjustment() {
       const orderId = document.getElementById('ra-order-id').value;
       const retDate = document.getElementById('ra-date').value || getTodayStr();
-      const retNote = document.getElementById('ra-note').value.trim();
+      const retNote = clean(document.getElementById('ra-note').value.trim());
       const ord = appState.orders.find(o => o.id === orderId);
       if (!ord) return;
 
@@ -3845,6 +4058,14 @@
 
     // ==================== BACKUP & CLIPBOARD HELPERS ====================
     function copyToClipboardFallback(text, successMsg) {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(() => legacyCopy(text, successMsg));
+        return;
+      }
+      legacyCopy(text, successMsg);
+    }
+
+    function legacyCopy(text, successMsg) {
       const ta = document.createElement('textarea');
       ta.value = text;
       ta.style.position = 'fixed';
@@ -3861,6 +4082,7 @@
     }
 
     function exportBackupJson() {
+      appState.lastBackup = getTodayStr(); saveState();
       const blob = new Blob([JSON.stringify(appState, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -3883,7 +4105,8 @@
         try {
           const parsed = JSON.parse(e.target.result);
           if (parsed && parsed.fx && Array.isArray(parsed.species) && Array.isArray(parsed.orders)) {
-            appState = parsed;
+            if (!confirm('還原將覆蓋目前所有資料，確定要繼續嗎？')) return;
+            appState = sanitizeDeep(parsed);
             saveState();
             initApp();
             showToast('資料還原成功！');
@@ -3899,6 +4122,7 @@
     }
 
     function initApp() {
+      rollFxHistory(); saveState();
       const dateInput = document.getElementById('q-date');
       if (dateInput && !dateInput.value) dateInput.value = getTodayStr();
       refreshGlobalFxDisplays();
@@ -3910,9 +4134,17 @@
       calculateConversion();
       renderFxDashboard();
       renderClientHistory();
+      const lb = appState.lastBackup;
+      const days = lb ? Math.round((new Date(getTodayStr()) - new Date(lb)) / 86400000) : null;
+      if (appState.orders.length && (days === null || days >= 14)) {
+        setTimeout(() => showToast(lb ? `已 ${days} 天未備份，建議按右上角「備份」` : '尚未備份過資料，建議按右上角「備份」'), 800);
+      }
     }
 
     document.addEventListener('DOMContentLoaded', initApp);
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+    });
   </script>
 </body>
 </html>
