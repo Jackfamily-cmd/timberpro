@@ -1211,21 +1211,38 @@
 
     <!-- ==================== TAB 5: 廠商週期與實出核銷 ==================== -->
     <section id="tab-clients" class="tab-panel">
+      <!-- Pending Shipments Alert Banner -->
+      <div id="pending-orders-banner" class="card" style="display:none; background:var(--gold-bg); border-color:var(--gold-accent);">
+        <div class="flex-between">
+          <div>
+            <strong class="text-wood" style="font-size:14px;" id="pending-orders-title">📦 目前有 0 筆待出貨預訂訂單</strong>
+            <div class="text-xs text-muted mt-2">倉庫撿貨檢尺完成後，請點擊「實際出貨核銷」輸入實際才數並扣除實體庫存。</div>
+          </div>
+          <button class="btn btn-gold btn-sm" onclick="filterPendingOrdersOnly()">只看待出貨訂單</button>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">🏭 廠商回購週期與出貨核銷管理</h2>
+          <h2 class="card-title">🏭 各廠商購買週期與出貨核銷紀錄</h2>
         </div>
 
-        <div class="form-group">
-          <input type="text" id="client-search" placeholder="搜尋廠商名稱或採購樹種..." oninput="renderClientHistory()" />
+        <div class="form-grid" style="margin-bottom: 10px;">
+          <div>
+            <input type="text" id="client-search" placeholder="搜尋木材行名稱或購買樹種..." oninput="renderClientHistory()" />
+          </div>
+          <div>
+            <select id="client-profit-filter" onchange="renderClientHistory()">
+              <option value="all">顯示全部訂單 (含待出貨/已出貨)</option>
+              <option value="pending">📦 僅看「待出貨預訂」訂單</option>
+              <option value="shipped">🚚 僅看「已實際出貨」訂單</option>
+              <option value="provisional">⏳ 僅看含「L/C 暫估毛利」訂單</option>
+              <option value="settled">✅ 僅看「L/C 已還款真實毛利」訂單</option>
+            </select>
+          </div>
         </div>
 
-        <div id="client-cycle-summary" style="margin-bottom:14px;"></div>
-
-        <div class="card-header">
-          <h3 class="card-title">📑 歷史報價 / 待出貨 / 實際出貨紀錄</h3>
-        </div>
-        <div id="order-history-list"></div>
+        <div id="client-cycles-list"></div>
       </div>
     </section>
 
@@ -1881,12 +1898,36 @@
     }
 
     function updatePendingOrderIndicators() {
-      const pendingCount = appState.orders.filter(o => o.status === 'pending').length;
+      const pendingList = appState.orders.filter(o => o.status === 'pending');
       const badge = document.getElementById('nav-pending-badge');
-      if (badge) {
-        badge.textContent = pendingCount;
-        badge.classList.toggle('show', pendingCount > 0);
+      const banner = document.getElementById('pending-orders-banner');
+      const title = document.getElementById('pending-orders-title');
+
+      if (pendingList.length > 0) {
+        if (badge) {
+          badge.textContent = pendingList.length;
+          badge.classList.add('show');
+        }
+        if (banner) banner.style.display = 'block';
+        if (title) title.textContent = `📦 目前有 ${pendingList.length} 筆待出貨預訂訂單等待現場檢尺核銷`;
+      } else {
+        if (badge) badge.classList.remove('show');
+        if (banner) banner.style.display = 'none';
       }
+    }
+
+    function filterPendingOrdersOnly() {
+      const sel = document.getElementById('client-profit-filter');
+      if (sel) sel.value = 'pending';
+      renderClientHistory();
+    }
+
+    function quickRequoteClient(clientName) {
+      const navBtn = document.querySelector('.nav-btn[data-tab="tab-quote"]');
+      switchTab('tab-quote', navBtn);
+      const clientInput = document.getElementById('q-client');
+      if (clientInput) clientInput.value = clientName;
+      showToast(`已帶入「${clientName}」客戶資料`);
     }
 
     function populateClientSuggestions() {
@@ -3014,161 +3055,315 @@
 
     // ==================== TAB 5: CLIENT CYCLES, VERIFICATION & RETURNS ====================
     function evaluateOrderProfit(ord) {
-      let totalCost = 0;
-      let hasSettledBatch = false;
-      let hasEstimatedBatch = false;
+      const netRev = Number(ord.totalAmount || 0);
+      let provisionalTotalCost = 0;
+      let currentTotalCost = 0;
+      let hasCostBasis = false;
+      let settledItemCount = 0;
+      let totalTrackableItems = 0;
 
-      (ord.items || []).forEach(it => {
+      const evaluatedItems = (ord.items || []).map(it => {
         const netCai = Math.max(0, Number(it.actualCai ?? it.quotedCai) - Number(it.returnedCai || 0));
-        if (Array.isArray(it.allocations) && it.allocations.length) {
-          it.allocations.forEach(al => {
+        const subRev = Math.round(netCai * Number(it.price || 0));
+
+        if (Array.isArray(it.allocations) && it.allocations.length > 0) {
+          let itemHasCost = false;
+          let itemAllSettled = true;
+          let itemProvCost = 0;
+          let itemCurrCost = 0;
+
+          const evalAllocs = it.allocations.map(al => {
             const alNetCai = Math.max(0, Number(al.actualCai ?? al.quotedCai) - Number(al.returnedCai || 0));
-            const sp = appState.species.find(s => s.id === al.speciesId);
-            if (sp) {
-              if (sp.lcStatus === 'settled') hasSettledBatch = true;
-              else hasEstimatedBatch = true;
-              totalCost += alNetCai * computeSpeciesUnitCostTwd(sp, ord.fxMode || 'lc');
-            } else {
-              totalCost += alNetCai * Number(al.snapshotUnitCostTwd || 0);
+            const sp = al.speciesId ? appState.species.find(s => s.id === al.speciesId) : null;
+            const provUnitCost = Number(al.snapshotUnitCostTwd || 0);
+
+            if (!sp && provUnitCost <= 0) {
+              return { ...al, netCai: alNetCai, hasCost: false };
             }
+
+            itemHasCost = true;
+            hasCostBasis = true;
+            totalTrackableItems++;
+
+            const currUnitCost = sp ? computeSpeciesUnitCostTwd(sp, ord.fxMode || 'lc') : provUnitCost;
+            const baseProvCost = provUnitCost > 0 ? provUnitCost : currUnitCost;
+            itemProvCost += alNetCai * baseProvCost;
+            itemCurrCost += alNetCai * currUnitCost;
+
+            let isSettled = false;
+            let appliedFx = getEstimatedLcFx();
+            if (sp) {
+              if (sp.lcStatus === 'settled' && Number(sp.lcActualFx) > 0) {
+                isSettled = true;
+                settledItemCount++;
+                appliedFx = Number(sp.lcActualFx);
+              } else {
+                itemAllSettled = false;
+              }
+            } else {
+              itemAllSettled = false;
+            }
+
+            return {
+              ...al,
+              batchLabel: sp ? sp.name : (al.batchName || al.batchLabel),
+              netCai: alNetCai,
+              hasCost: true,
+              isSettled,
+              appliedFx,
+              currCostPerCai: currUnitCost
+            };
           });
-        } else {
-          const sp = appState.species.find(s => s.id === it.speciesId);
-          if (sp) {
-            if (sp.lcStatus === 'settled') hasSettledBatch = true;
-            else hasEstimatedBatch = true;
-            totalCost += netCai * computeSpeciesUnitCostTwd(sp, ord.fxMode || 'lc');
-          } else {
-            totalCost += netCai * Number(it.snapshotUnitCostTwd || 0);
-          }
+
+          provisionalTotalCost += itemProvCost;
+          currentTotalCost += itemCurrCost;
+
+          return {
+            ...it,
+            netCai,
+            subRev,
+            hasCost: itemHasCost,
+            isSettled: itemHasCost && itemAllSettled,
+            isSplit: evalAllocs.length > 1,
+            evalAllocs
+          };
         }
+
+        const sp = it.speciesId ? appState.species.find(s => s.id === it.speciesId) : null;
+        const provUnitCost = Number(it.snapshotUnitCostTwd || 0);
+        if (!sp && provUnitCost <= 0) {
+          return { ...it, netCai, subRev, hasCost: false, isSplit: false };
+        }
+
+        hasCostBasis = true;
+        totalTrackableItems++;
+
+        const currUnitCost = sp ? computeSpeciesUnitCostTwd(sp, ord.fxMode || 'lc') : provUnitCost;
+        const baseProvCost = provUnitCost > 0 ? provUnitCost : currUnitCost;
+        provisionalTotalCost += netCai * baseProvCost;
+        currentTotalCost += netCai * currUnitCost;
+
+        let isSettled = false;
+        let appliedFx = getEstimatedLcFx();
+        if (sp && sp.lcStatus === 'settled' && Number(sp.lcActualFx) > 0) {
+          isSettled = true;
+          settledItemCount++;
+          appliedFx = Number(sp.lcActualFx);
+        }
+
+        return {
+          ...it,
+          netCai,
+          subRev,
+          hasCost: true,
+          isSettled,
+          isSplit: false,
+          appliedFx,
+          currCostPerCai: currUnitCost
+        };
       });
 
-      totalCost = Math.round(totalCost);
-      const netRev = Number(ord.totalAmount || 0);
+      const isFullySettled = hasCostBasis && totalTrackableItems > 0 && settledItemCount === totalTrackableItems;
+      const isPartiallySettled = hasCostBasis && settledItemCount > 0 && settledItemCount < totalTrackableItems;
+      const totalCost = Math.round(currentTotalCost);
+      const provProfit = Math.round(netRev - provisionalTotalCost);
       const profit = netRev - totalCost;
       const margin = netRev > 0 ? ((profit / netRev) * 100).toFixed(1) : '0.0';
-      return { totalCost, profit, margin, hasSettledBatch, hasEstimatedBatch };
+      const fxVarianceTwd = profit - provProfit;
+
+      return {
+        totalCost,
+        profit,
+        margin,
+        hasCostBasis,
+        isFullySettled,
+        isPartiallySettled,
+        fxVarianceTwd,
+        evaluatedItems
+      };
     }
 
     function renderClientHistory() {
+      updatePendingOrderIndicators();
       const kw = (document.getElementById('client-search').value || '').trim().toLowerCase();
-      const summaryContainer = document.getElementById('client-cycle-summary');
-      const listContainer = document.getElementById('order-history-list');
+      const filterEl = document.getElementById('client-profit-filter');
+      const filter = filterEl ? filterEl.value : 'all';
+      const container = document.getElementById('client-cycles-list');
+      if (!container) return;
 
       const clientMap = {};
       appState.orders.forEach(ord => {
         if (!clientMap[ord.client]) {
-          clientMap[ord.client] = { client: ord.client, dates: [], totalSpend: 0, orderCount: 0, speciesSet: new Set() };
+          clientMap[ord.client] = [];
         }
-        clientMap[ord.client].dates.push(ord.date);
-        clientMap[ord.client].totalSpend += Number(ord.totalAmount || 0);
-        clientMap[ord.client].orderCount += 1;
-        (ord.items || []).forEach(it => clientMap[ord.client].speciesSet.add(it.baseName || stripBatchTag(it.name)));
+        clientMap[ord.client].push(ord);
       });
 
-      const clients = Object.values(clientMap).filter(c =>
-        !kw || c.client.toLowerCase().includes(kw) || [...c.speciesSet].some(s => s.toLowerCase().includes(kw))
-      );
-
-      if (clients.length) {
-        summaryContainer.innerHTML = clients.map(c => {
-          const sortedDates = [...new Set(c.dates)].sort();
-          let avgCycleText = '首次下單 (累積中)';
-          let isDueSoon = false;
-          if (sortedDates.length >= 2) {
-            const first = new Date(sortedDates[0]);
-            const last = new Date(sortedDates[sortedDates.length - 1]);
-            const avgDays = Math.round((last - first) / (1000 * 60 * 60 * 24) / (sortedDates.length - 1));
-            const daysSinceLast = Math.round((new Date(getTodayStr()) - last) / (1000 * 60 * 60 * 24));
-            isDueSoon = daysSinceLast >= avgDays;
-            avgCycleText = `平均 ${avgDays} 天補貨 (距上次 ${daysSinceLast} 天)`;
-          }
-          return `
-            <div style="background:var(--bg-app); border:1px solid ${isDueSoon ? '#f87171' : 'var(--border-color)'}; border-radius:var(--radius-sm); padding:10px; margin-bottom:8px;">
-              <div class="flex-between">
-                <strong class="text-wood">${c.client}</strong>
-                <span class="badge ${isDueSoon ? 'badge-danger' : 'badge-neutral'}">${avgCycleText}</span>
-              </div>
-              <div class="text-xs text-muted mt-2">
-                常購樹種：${[...c.speciesSet].join('、')} ｜ 累積交易 ${c.orderCount} 筆 (NT$ ${c.totalSpend.toLocaleString()})
-              </div>
-            </div>
-          `;
-        }).join('');
-      } else {
-        summaryContainer.innerHTML = '';
-      }
-
-      const filteredOrders = appState.orders.filter(ord =>
-        !kw ||
-        ord.client.toLowerCase().includes(kw) ||
-        (ord.items || []).some(it => (it.name || '').toLowerCase().includes(kw))
-      );
-
-      if (!filteredOrders.length) {
-        listContainer.innerHTML = '<div class="text-muted text-sm" style="text-align:center; padding:18px 0;">尚無符合條件的訂單紀錄</div>';
+      const clientNames = Object.keys(clientMap);
+      if (clientNames.length === 0) {
+        container.innerHTML = `<div class="text-muted text-sm" style="text-align:center; padding:20px 0;">尚無任何歷史報價與成交紀錄。</div>`;
         return;
       }
 
-      listContainer.innerHTML = filteredOrders.map(ord => {
-        const isPending = ord.status === 'pending';
-        const prof = evaluateOrderProfit(ord);
-        const lcStatusLabel = prof.hasSettledBatch && !prof.hasEstimatedBatch
-          ? '<span class="badge badge-success">✅ L/C 已鎖匯真實毛利</span>'
-          : '<span class="badge badge-warn">⏳ 含暫估匯率毛利</span>';
+      const todayMs = new Date().setHours(0, 0, 0, 0);
+      let renderedAny = false;
 
-        const itemsHtml = (ord.items || []).map(it => {
-          const netCai = Math.max(0, Number(it.actualCai ?? it.quotedCai) - Number(it.returnedCai || 0));
-          const diffCai = Math.round((Number(it.actualCai ?? it.quotedCai) - Number(it.quotedCai)) * 10) / 10;
-          const diffStr = diffCai !== 0 ? ` (${diffCai > 0 ? '+' : ''}${diffCai}才)` : '';
-          const retStr = Number(it.returnedCai || 0) > 0 ? ` <span class="text-danger">[退回 -${it.returnedCai}才]</span>` : '';
-          return `
-            <div class="text-xs" style="margin-top:4px; color:var(--text-main);">
-              • <strong>${it.baseName || stripBatchTag(it.name)}</strong> (${it.spec})：
-              報價 ${it.quotedCai}才 → ${isPending ? '待檢尺' : `實出 ${it.actualCai}才${diffStr}`}${retStr} ｜ 淨計 <strong>${netCai} 才</strong> × $${it.price}
-            </div>
-          `;
-        }).join('');
+      const htmlBlocks = clientNames.map(clientName => {
+        const allClientOrders = clientMap[clientName].slice().sort((a, b) => new Date(b.date) - new Date(a.date));
+
+        const visibleOrders = allClientOrders.filter(o => {
+          const matchText = !kw ||
+            clientName.toLowerCase().includes(kw) ||
+            (o.items || []).some(it =>
+              (it.name || '').toLowerCase().includes(kw) ||
+              (it.baseName || '').toLowerCase().includes(kw) ||
+              (it.spec || '').toLowerCase().includes(kw)
+            );
+          if (!matchText) return false;
+          if (filter === 'pending' && o.status !== 'pending') return false;
+          if (filter === 'shipped' && o.status !== 'shipped') return false;
+          const ev = evaluateOrderProfit(o);
+          if (filter === 'provisional' && ev.isFullySettled) return false;
+          if (filter === 'settled' && !ev.isFullySettled) return false;
+          return true;
+        });
+
+        if (visibleOrders.length === 0) return '';
+        renderedAny = true;
+
+        const shippedOrders = allClientOrders.filter(o => o.status === 'shipped');
+        let avgCycleDays = null;
+        if (shippedOrders.length >= 2) {
+          const sortedAsc = shippedOrders.slice().sort((a, b) => new Date(a.date) - new Date(b.date));
+          let diffSum = 0;
+          for (let i = 1; i < sortedAsc.length; i++) {
+            diffSum += Math.max(1, Math.round((new Date(sortedAsc[i].date) - new Date(sortedAsc[i - 1].date)) / 86400000));
+          }
+          avgCycleDays = Math.round(diffSum / (sortedAsc.length - 1));
+        }
+
+        const latestDate = allClientOrders[0].date;
+        const daysSinceLast = Math.max(0, Math.round((todayMs - new Date(latestDate + 'T00:00:00').getTime()) / 86400000));
+        const dueForReorder = avgCycleDays !== null && daysSinceLast >= avgCycleDays;
+        const clientTotalSpent = shippedOrders.reduce((acc, o) => acc + Number(o.totalAmount || 0), 0);
+        const speciesSet = new Set();
+        allClientOrders.forEach(o => (o.items || []).forEach(it => speciesSet.add(it.baseName || stripBatchTag(it.name))));
 
         return `
-          <div class="inv-card" style="border-left: 4px solid ${isPending ? 'var(--gold-accent)' : '#15803d'};">
-            <div class="flex-between">
+          <div class="inv-card ${dueForReorder ? 'low-stock' : ''}" style="margin-bottom:14px;">
+            <div class="flex-between" style="align-items:flex-start; margin-bottom:8px;">
               <div>
-                <strong class="text-wood" style="font-size:15px;">${ord.client}</strong>
-                <span class="text-xs text-muted"> (${ord.date})</span>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <strong class="text-wood" style="font-size:15.5px;">${clientName}</strong>
+                  ${dueForReorder ? '<span class="badge badge-danger">🔔 已達回購週期</span>' : ''}
+                </div>
+                <div class="text-xs text-muted mt-2">
+                  平均購買週期：<strong>${avgCycleDays !== null ? `每 ${avgCycleDays} 天` : '單次採購'}</strong> ｜ 距上次下單：<strong>${daysSinceLast} 天</strong> ｜ 累計實出金額：<strong class="mono">NT$ ${clientTotalSpent.toLocaleString()}</strong>
+                </div>
+                <div class="text-xs text-muted">常購樹種：${[...speciesSet].join('、')}</div>
               </div>
-              ${isPending
-                ? '<span class="badge badge-warn">📦 待出貨預訂</span>'
-                : '<span class="badge badge-success">🚚 已實際出貨</span>'}
+              <button class="btn btn-gold btn-sm" onclick="quickRequoteClient('${clientName.replace(/'/g, "\\'")}')">再次報價</button>
             </div>
 
-            <div style="margin-top:5px;">${lcStatusLabel}</div>
-            ${itemsHtml}
+            ${visibleOrders.map(o => {
+              const isPending = o.status === 'pending';
+              const ev = evaluateOrderProfit(o);
+              const qCai = Number(o.quotedTotalCai ?? o.actualTotalCai ?? 0);
+              const retCai = Number(o.returnedTotalCai || 0);
+              const netTotalCai = Math.max(0, Math.round((Number(o.actualTotalCai ?? qCai) - retCai) * 10) / 10);
+              const diffCai = Number((netTotalCai - qCai).toFixed(1));
 
-            <div class="summary-panel" style="padding:8px 10px; margin-top:8px;">
-              <div class="flex-between text-xs">
-                <span>原報價：${ord.quotedTotalCai} 才 (NT$ ${Number(ord.quotedTotalAmount).toLocaleString()})</span>
-                <span>淨實收：<strong>${Math.max(0, Number(ord.actualTotalCai) - Number(ord.returnedTotalCai || 0))} 才 (NT$ ${Number(ord.totalAmount).toLocaleString()})</strong></span>
-              </div>
-              <div class="flex-between text-xs mt-2">
-                <span>成本：NT$ ${prof.totalCost.toLocaleString()}</span>
-                <span>毛利：<strong class="${prof.profit >= 0 ? 'text-success' : 'text-danger'}">NT$ ${prof.profit.toLocaleString()} (${prof.margin}%)</strong></span>
-              </div>
-            </div>
+              let profitBadgeHtml = '';
+              if (ev.hasCostBasis) {
+                const statusLabel = ev.isFullySettled
+                  ? '✅ L/C已還款真實毛利'
+                  : (ev.isPartiallySettled ? '⏳ 部分L/C已結算毛利' : '⏳ L/C暫估毛利');
+                const varHtml = (ev.isFullySettled || ev.isPartiallySettled) && ev.fxVarianceTwd !== 0
+                  ? ` (匯差損益 ${ev.fxVarianceTwd >= 0 ? '+' : ''}NT$ ${ev.fxVarianceTwd.toLocaleString()})`
+                  : '';
+                profitBadgeHtml = `
+                  <div class="flex-between" style="margin-top:6px; padding-top:6px; border-top:1px dashed var(--border-color); flex-wrap:wrap; gap:4px;">
+                    <span class="badge ${ev.isFullySettled ? 'badge-success' : 'badge-warn'}">${statusLabel}</span>
+                    <span class="mono text-xs font-bold ${ev.profit >= 0 ? 'text-success' : 'text-danger'}">
+                      NT$ ${ev.profit.toLocaleString()} (${ev.margin}%)${varHtml}
+                    </span>
+                  </div>
+                `;
+              }
 
-            <div class="flex-between mt-2" style="flex-wrap:wrap;">
-              ${isPending
-                ? `<button class="btn btn-success btn-sm" onclick="openShipVerifyModal('${ord.id}')">🚚 實際出貨核銷</button>`
-                : `<div style="display:flex; gap:6px;">
-                    <button class="btn btn-outline btn-sm" onclick="openReturnAdjustModal('${ord.id}')">↩️ 退貨 / 修正</button>
-                    <button class="btn btn-primary btn-sm" onclick="openStatementModal('${ord.id}')">📄 實出對帳單</button>
-                   </div>`}
-              <button class="btn btn-danger-outline btn-sm" onclick="deleteOrder('${ord.id}')">刪除紀錄</button>
-            </div>
+              return `
+                <div style="background:var(--bg-app); border:1px solid ${isPending ? 'var(--gold-accent)' : 'var(--border-color)'}; border-radius:10px; padding:10px 12px; margin-top:8px;">
+                  <div class="flex-between" style="flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                      ${isPending
+                        ? '<span class="badge badge-warn">📦 待出貨預訂</span>'
+                        : '<span class="badge badge-success">🚚 已實際出貨</span>'}
+                      ${retCai > 0 ? `<span class="badge badge-danger">↩️ 退貨折讓 -${retCai}才</span>` : ''}
+                      <span class="text-xs text-muted mono">報價日 ${o.date}${!isPending && o.shipDate ? ` ｜ 出貨日 ${o.shipDate}` : ''}</span>
+                    </div>
+                    <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                      ${isPending
+                        ? `<button class="btn btn-success btn-sm" onclick="openShipVerifyModal('${o.id}')">🚚 實際出貨核銷</button>`
+                        : `<button class="btn btn-primary btn-sm" onclick="openStatementModal('${o.id}')">📄 實出對帳單</button>
+                           <button class="btn btn-outline btn-sm text-danger" onclick="openReturnAdjustModal('${o.id}')">↩️ 退貨 / 修正</button>`}
+                      <button class="btn btn-danger-outline btn-sm" onclick="deleteOrder('${o.id}')">刪除</button>
+                    </div>
+                  </div>
+
+                  <div class="flex-between" style="font-size:13px; margin-bottom:6px; background:#fff; padding:6px 8px; border-radius:6px; border:1px solid var(--border-color);">
+                    <span>
+                      ${isPending
+                        ? `預訂總計：<strong class="mono">${qCai.toFixed(1)} 才</strong>`
+                        : `原報價 <span class="mono">${qCai.toFixed(1)}才</span> → <strong>${retCai > 0 ? '退貨後淨實出' : '實出'} <span class="mono">${netTotalCai.toFixed(1)} 才</span></strong> (${diffCai >= 0 ? '+' : ''}${diffCai}才)`}
+                    </span>
+                    <strong class="mono text-wood">NT$ ${Number(o.totalAmount || 0).toLocaleString()}</strong>
+                  </div>
+
+                  ${ev.evaluatedItems.map(it => {
+                    const itemQCai = Number(it.quotedCai ?? it.actualCai ?? 0);
+                    const itemGrossShippedCai = Number(it.actualCai ?? itemQCai);
+                    const itemRetCai = Number(it.returnedCai || 0);
+                    const itemNetCai = it.netCai;
+                    const itemDiff = Number((itemNetCai - itemQCai).toFixed(1));
+                    const title = it.baseName || stripBatchTag(it.name);
+
+                    const allocDetailsHtml = (it.isSplit && Array.isArray(it.evalAllocs))
+                      ? `<div class="text-xs text-muted" style="padding-left:14px; margin-top:2px;">
+                          ${it.evalAllocs.map(al => `↳ ${al.batchLabel}：<strong>${al.netCai} 才</strong> (${al.hasCost ? (al.isSettled ? `實付${al.appliedFx}` : `暫估${al.appliedFx}`) : '無成本'})`).join('<br>')}
+                         </div>`
+                      : '';
+
+                    return `
+                      <div class="text-muted" style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:4px;">
+                        <div>
+                          <span>• <strong style="color:var(--text-main);">${title}</strong> (${it.spec}) ${it.isSplit ? '<span class="badge badge-warn" style="padding:1px 5px; font-size:10px;">跨櫃拆批</span>' : ''}</span><br>
+                          <span class="mono text-xs" style="padding-left:10px;">
+                            ${isPending
+                              ? `預訂 ${itemQCai} 才 × $${it.price}`
+                              : (itemRetCai > 0
+                                ? `報價 ${itemQCai} → 初出 ${itemGrossShippedCai} → <strong class="text-danger">退回 -${itemRetCai}</strong> → <strong>淨實出 ${itemNetCai} 才</strong> × $${it.price}`
+                                : `報價 ${itemQCai} 才 → <strong>實出 ${itemNetCai} 才</strong> (${itemDiff >= 0 ? '+' : ''}${itemDiff} 才) × $${it.price}`)}
+                          </span>
+                          ${allocDetailsHtml}
+                        </div>
+                        ${(!it.isSplit && it.hasCost) ? `<span class="mono text-xs ${it.isSettled ? 'text-success' : 'text-muted'}">${it.isSettled ? `實付匯率${it.appliedFx}` : `暫估匯率${it.appliedFx}`}</span>` : ''}
+                      </div>
+                    `;
+                  }).join('')}
+
+                  ${o.returnNote ? `<div class="text-xs text-danger" style="margin-top:4px;">↩️ 退貨備註 (${o.returnDate || ''})：${o.returnReason || o.returnNote}</div>` : ''}
+
+                  ${profitBadgeHtml}
+                </div>
+              `;
+            }).join('')}
           </div>
         `;
       }).join('');
+
+      container.innerHTML = renderedAny
+        ? htmlBlocks
+        : `<div class="text-muted text-sm" style="text-align:center; padding:20px 0;">查無符合篩選條件的廠商或訂單紀錄。</div>`;
     }
 
     function deleteOrder(orderId) {
