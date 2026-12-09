@@ -1351,6 +1351,10 @@
             <input type="text" id="sp-origin" placeholder="例：美國賓州 / 緬甸" />
           </div>
           <div class="form-group">
+            <label>預設國外供應商（詢價單自動分組）</label>
+            <select id="sp-supplier"></select>
+          </div>
+          <div class="form-group">
             <label>等級與規格 *</label>
             <input type="text" id="sp-spec" placeholder="例：FAS 4/4&quot; × RWL × 8'-12'" />
           </div>
@@ -1465,39 +1469,32 @@
     </div>
   </div>
 
-  <!-- ==================== MODAL 4: 低庫存國外詢價單 (RFQ) - 升級版 ==================== -->
+  <!-- ==================== MODAL 4: 國外詢價單 (依供應商分組) ==================== -->
   <div id="rfq-modal" class="modal-backdrop">
-    <div class="modal-box" style="max-width: 660px;">
+    <div class="modal-box" style="max-width: 680px;">
       <div class="modal-header">
         <h3>🚢 國外供應商採購詢價單 (RFQ)</h3>
         <button class="modal-close" onclick="closeModal('rfq-modal')">&times;</button>
       </div>
-      <div class="modal-body">
-        <div class="form-grid">
-          <div class="form-group">
-            <label>國外供應商 / 林場名稱</label>
-            <input type="text" id="rfq-supplier" value="North American Hardwood Exports" oninput="renderRfqContent()" />
-          </div>
-          <div class="form-group">
-            <label>貿易條件與目的港</label>
-            <input type="text" id="rfq-terms" value="CIF Taichung Port, Taiwan" oninput="renderRfqContent()" />
-          </div>
-        </div>
-
-        <div id="rfq-items-summary" style="margin-bottom: 12px;"></div>
-
-        <div class="form-group">
-          <label>英文詢價信預覽（可直接複製寄信或發送 WhatsApp）</label>
-          <textarea id="rfq-email-text" rows="8" class="mono text-xs" readonly></textarea>
-        </div>
-
-        <!-- Clean Printable / Screenshot RFQ Formal Card -->
-        <div id="rfq-formal-card" class="a4-quote-sheet" style="display:none; margin-top:12px;"></div>
-      </div>
+      <div class="modal-body" id="rfq-body"></div>
       <div class="modal-footer" style="flex-wrap:wrap;">
-        <button class="btn btn-gold btn-sm" onclick="copyRfqEnglish()" style="flex:1;">📋 複製英文詢價信</button>
-        <button class="btn btn-success btn-sm" onclick="downloadRfqCsv()" style="flex:1;">⬇️ 下載 CSV 明細</button>
         <button class="btn btn-primary btn-sm" onclick="toggleRfqFormalView()" style="flex:1;">🖼️ 切換截圖預覽</button>
+        <button class="btn btn-outline btn-sm" onclick="closeModal('rfq-modal')" style="flex:1;">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 4b: 供應商資料 ==================== -->
+  <div id="supplier-modal" class="modal-backdrop">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>🏢 國外供應商資料</h3>
+        <button class="modal-close" onclick="closeSupplierModal()">&times;</button>
+      </div>
+      <div class="modal-body" id="supplier-list"></div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" onclick="addSupplier()">+ 新增供應商</button>
+        <button class="btn btn-primary" onclick="closeSupplierModal()">完成</button>
       </div>
     </div>
   </div>
@@ -1624,7 +1621,7 @@
     }
     function clearAllData() {
       if (!confirm('將清空所有樹種與訂單（含範例資料），匯率設定會保留。\n建議先按「備份」。確定清空嗎？')) return;
-      appState = { fx: appState.fx, species: [], orders: [], lastBackup: appState.lastBackup };
+      appState = { fx: appState.fx, suppliers: appState.suppliers || [], species: [], orders: [], lastBackup: appState.lastBackup };
       saveState(); quoteDraftItems = []; initApp(); showToast('已清空資料');
     }
 
@@ -2920,6 +2917,7 @@
         document.getElementById('sp-lc-due').value = addDaysStr(getTodayStr(), 180);
       }
 
+      fillSupplierSelect('sp-supplier', isEdit ? (appState.species.find(s => s.id === spId) || {}).supplierId : '');
       toggleLcLockedInput();
       calcSuggestedMinStock();
       previewSpeciesUnitCost();
@@ -3020,7 +3018,8 @@
         lcStatus,
         lcActualFx,
         lcRatePct,
-        lcDueDate
+        lcDueDate,
+        supplierId: document.getElementById('sp-supplier').value
       };
 
       if (id) {
@@ -3038,160 +3037,186 @@
       showToast(lcStatus === 'settled' ? '已儲存並鎖定實際還款匯率，歷史訂單毛利已自動同步更新！' : '已儲存樹種批次資料');
     }
 
-    // ==================== LOW STOCK FOREIGN SUPPLIER RFQ (MATCHING index_V5 MODE) ====================
+    // ==================== 國外詢價單 (RFQ)：依供應商分組 ====================
+    let rfqMeta = {};
+    function getSuppliers() { return (appState.suppliers = appState.suppliers || []); }
+    function supplierOf(id) { return getSuppliers().find(x => x.id === id) || null; }
+    function supplierOptions(sel, withBlank = true) {
+      return (withBlank ? '<option value="">— 未指定供應商 —</option>' : '') +
+        getSuppliers().map(x => `<option value="${escAttr(x.id)}" ${x.id === sel ? 'selected' : ''}>${escAttr(x.name)}</option>`).join('');
+    }
+    function fillSupplierSelect(id, sel) { document.getElementById(id).innerHTML = supplierOptions(sel || ''); }
+
+    function openSupplierModal() { renderSupplierList(); openModal('supplier-modal'); }
+    function closeSupplierModal() { closeModal('supplier-modal'); if (document.getElementById('rfq-modal').classList.contains('open')) renderRfqContent(); }
+    function renderSupplierList() {
+      const list = getSuppliers();
+      document.getElementById('supplier-list').innerHTML = list.length ? list.map((x, i) => `
+        <div class="quote-item-box">
+          <div class="form-grid">
+            <div class="form-group"><label>公司名稱</label><input type="text" value="${escAttr(x.name)}" onchange="updateSupplier(${i},'name',this.value)" /></div>
+            <div class="form-group"><label>收件 Email</label><input type="text" value="${escAttr(x.email)}" onchange="updateSupplier(${i},'email',this.value)" /></div>
+            <div class="form-group"><label>貿易條件 / 目的港</label><input type="text" value="${escAttr(x.terms)}" onchange="updateSupplier(${i},'terms',this.value)" /></div>
+            <div class="form-group"><label>付款條件</label><input type="text" value="${escAttr(x.payment)}" onchange="updateSupplier(${i},'payment',this.value)" /></div>
+          </div>
+          <button class="btn btn-danger-outline btn-sm" onclick="deleteSupplier(${i})">刪除此供應商</button>
+        </div>`).join('') : '<div class="text-muted text-sm">尚未建立供應商，請按下方「+ 新增供應商」。</div>';
+    }
+    function addSupplier() {
+      getSuppliers().push({ id: 'sup-' + Date.now(), name: '新供應商 ' + (getSuppliers().length + 1), email: '', terms: 'CIF Taichung Port, Taiwan', payment: '180-Day Usance L/C or T/T' });
+      saveState(); renderSupplierList();
+    }
+    function updateSupplier(i, field, val) { getSuppliers()[i][field] = clean(val.trim()); saveState(); }
+    function deleteSupplier(i) {
+      const x = getSuppliers()[i];
+      if (!confirm(`確定刪除供應商「${x.name}」？其樹種會變成「未指定供應商」。`)) return;
+      appState.species.forEach(sp => { if (sp.supplierId === x.id) sp.supplierId = ''; });
+      currentRfqList.forEach(it => { if (it.supplierId === x.id) it.supplierId = ''; });
+      getSuppliers().splice(i, 1);
+      saveState(); renderSupplierList();
+    }
+
+    function rfqItemFromSpecies(sp) {
+      const minCai = Number(sp.minStockCai || 1000);
+      const targetCai = Math.max(minCai * 2 - Number(sp.stockCai), minCai, 1000);
+      const bf = Math.ceil((targetCai / BF_TO_CAI_EXACT) / 100) * 100;
+      return { ...sp, cleanName: stripBatchTag(sp.name), suggestCai: Math.round(targetCai), suggestBf: bf, suggestMbf: (bf / 1000).toFixed(2) };
+    }
+
     function openRfqModal() {
-      let lowList = appState.species.filter(sp => isLowStock(sp));
+      let lowList = appState.species.filter(isLowStock);
       if (lowList.length === 0) {
         lowList = appState.species.slice(0, 2);
         showToast('目前無低庫存項目，已帶入主力樹種供預先詢價');
       }
-
-      currentRfqList = lowList.map(sp => {
-        const minCai = Number(sp.minStockCai || 1000);
-        const targetCai = Math.max(minCai * 2 - Number(sp.stockCai), minCai, 1000);
-        const suggestBf = Math.ceil((targetCai / BF_TO_CAI_EXACT) / 100) * 100;
-        return {
-          ...sp,
-          cleanName: stripBatchTag(sp.name),
-          suggestCai: Math.round(targetCai),
-          suggestBf: suggestBf,
-          suggestMbf: (suggestBf / 1000).toFixed(2)
-        };
-      });
-
+      currentRfqList = lowList.map(rfqItemFromSpecies);
       rfqFormalVisible = false;
-      const formalCard = document.getElementById('rfq-formal-card');
-      if (formalCard) formalCard.style.display = 'none';
-
+      rfqMeta = {};
       renderRfqContent();
       openModal('rfq-modal');
     }
 
-    function renderRfqContent() {
-      const supplier = clean(document.getElementById('rfq-supplier').value.trim()) || 'Valued Supplier';
-      const terms = clean(document.getElementById('rfq-terms').value.trim()) || 'CIF Taichung Port, Taiwan';
-      const today = getTodayStr();
-
-      document.getElementById('rfq-items-summary').innerHTML = currentRfqList.map((item, idx) => `
-        <div class="quote-item-box" style="margin-bottom:8px;">
-          <div class="flex-between">
-            <strong>${idx + 1}. ${item.cleanName} (${item.enName})</strong>
-            <span class="badge badge-danger">現存 ${item.stockCai} / 警戒 ${item.minStockCai} 才</span>
-          </div>
-          <div class="text-xs text-muted" style="margin:4px 0;">規格：${item.spec} ｜ 產地：${item.origin || '進口'}</div>
-          <div class="flex-between" style="margin-top:6px;">
-            <span class="text-xs">建議採購量：</span>
-            <div style="display:flex; align-items:center; gap:6px;">
-              <input type="number" value="${item.suggestBf}" step="100" style="width:105px; padding:5px 8px; font-size:13px;"
-                onchange="updateRfqItemBf(${idx}, this.value)" />
-              <span class="text-xs font-bold mono">BF (${item.suggestMbf} MBF)</span>
-            </div>
-          </div>
-        </div>
-      `).join('');
-
-      const itemLines = currentRfqList.map((it, idx) =>
-        `${idx + 1}. ${it.enName} (${it.cleanName}) - Spec: ${it.spec} - Qty: ${it.suggestBf.toLocaleString()} BF (${it.suggestMbf} MBF) [Last Ref: US$${it.costMbf}/MBF]`
-      );
-
-      const emailText = [
-        `Subject: Request for Quotation (RFQ) - Hardwood Lumber Restock (${today})`,
-        ``,
-        `Dear ${supplier},`,
-        ``,
-        `We are looking to restock the following kiln-dried (KD) hardwood lumber items. Please quote your best ${terms} prices, available tally, and earliest vessel schedule:`,
-        ``,
-        ...itemLines,
-        ``,
-        `Trade Terms: ${terms}`,
+    function rfqLetter(k) {
+      const sup = supplierOf(k) || { name: 'Valued Supplier', terms: 'CIF Taichung Port, Taiwan', payment: '180-Day Usance L/C or T/T' };
+      const meta = rfqMeta[k] || { cont: "40' HC", ship: '' };
+      const lines = currentRfqList.filter(x => (x.supplierId || '') === k).map((it, n) =>
+        `${n + 1}. ${it.enName} (${it.cleanName}) - Spec: ${it.spec} - Qty: ${it.suggestBf.toLocaleString()} BF (${it.suggestMbf} MBF) [Last Ref: US$${it.costMbf}/MBF]`);
+      return [
+        `Subject: Request for Quotation (RFQ) - Hardwood Lumber Restock (${getTodayStr()})`, ``,
+        `Dear ${sup.name},`, ``,
+        `We are looking to restock the following kiln-dried (KD) hardwood lumber items. Please quote your best ${sup.terms} prices, available tally, and earliest vessel schedule:`, ``,
+        ...lines, ``,
+        `Trade Terms: ${sup.terms}`,
+        `Container: ${meta.cont}`,
+        meta.ship ? `Required Shipment: ${meta.ship}` : '',
         `Moisture Content: KD 8%-12%`,
-        `Payment Terms: 180-Day Usance L/C or T/T`,
-        ``,
-        `Best regards,`,
-        `Procurement Team`,
-        `IMPORT TIMBER TRADING CO., LTD. (Taiwan)`
-      ].join('\n');
-
-      document.getElementById('rfq-email-text').value = emailText;
-
-      document.getElementById('rfq-formal-card').innerHTML = `
-        <div class="a4-header-bar">
-          <div>
-            <div class="a4-company-title">IMPORT TIMBER TRADING CO., LTD.</div>
-            <div style="font-size:11.5px; color:#64748b; margin-top:2px;">Hardwood Lumber Importer & Distributor ｜ Taiwan</div>
-          </div>
-          <div class="a4-doc-badge">
-            <h2 style="font-size:15px; letter-spacing:1px;">REQUEST FOR QUOTATION</h2>
-            <div style="font-size:11px; color:#64748b;">Date: ${today}</div>
-          </div>
-        </div>
-        <div class="a4-meta-grid">
-          <div><strong>To Supplier:</strong> ${supplier}</div>
-          <div><strong>Trade Terms:</strong> ${terms}</div>
-          <div><strong>Moisture:</strong> KD 8% - 12%</div>
-          <div><strong>Payment:</strong> 180-Day Usance L/C or T/T</div>
-        </div>
-        <table class="a4-table">
-          <thead>
-            <tr>
-              <th>Species / Specification</th>
-              <th class="a4-text-right">Qty (BF)</th>
-              <th class="a4-text-right">Volume (MBF)</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${currentRfqList.map(it => `
-              <tr>
-                <td><strong>${it.enName}</strong><br><span style="font-size:11px; color:#64748b;">${it.spec}</span></td>
-                <td class="a4-text-right mono">${it.suggestBf.toLocaleString()}</td>
-                <td class="a4-text-right mono">${it.suggestMbf}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      `;
+        `Payment Terms: ${sup.payment}`, ``,
+        `Best regards,`, `Procurement Team`, `IMPORT TIMBER TRADING CO., LTD. (Taiwan)`
+      ].filter((l, i, a) => !(l === '' && a[i - 1] === '' )).join('\n');
     }
 
-    function updateRfqItemBf(idx, newBf) {
-      const val = Math.max(100, parseInt(newBf) || 100);
-      currentRfqList[idx].suggestBf = val;
-      currentRfqList[idx].suggestMbf = (val / 1000).toFixed(2);
+    function renderRfqContent() {
+      const body = document.getElementById('rfq-body');
+      if (!body) return;
+      const groups = {};
+      currentRfqList.forEach((it, i) => { (groups[it.supplierId || ''] = groups[it.supplierId || ''] || []).push(i); });
+      const keys = Object.keys(groups).sort((a, b) => a === '' ? 1 : b === '' ? -1 : 0);
+      const addable = appState.species.filter(sp => !currentRfqList.some(x => x.id === sp.id));
+      let html = `<div class="flex-between" style="margin-bottom:10px; gap:6px; flex-wrap:wrap;">
+        <button class="btn btn-outline btn-sm" onclick="openSupplierModal()">🏢 管理供應商 (${getSuppliers().length})</button>
+        <div style="display:flex; gap:4px;"><select id="rfq-add-sel">${addable.map(sp => `<option value="${escAttr(sp.id)}">${sp.name}</option>`).join('')}</select>
+        <button class="btn btn-outline btn-sm" onclick="addRfqItem()">+ 加入品項</button></div></div>`;
+      if (!currentRfqList.length) html += '<div class="text-muted text-sm" style="text-align:center; padding:16px 0;">詢價單沒有品項，請從右上角加入。</div>';
+      keys.forEach(k => {
+        const sup = supplierOf(k), meta = rfqMeta[k] || (rfqMeta[k] = { cont: "40' HC", ship: '' });
+        const items = groups[k].map(i => {
+          const it = currentRfqList[i];
+          return `<div style="border-top:1px dashed var(--border-color); padding:7px 0;">
+            <div class="flex-between"><strong class="text-sm">${it.cleanName} (${it.enName})</strong>
+              <button class="btn btn-danger-outline btn-sm" onclick="removeRfqItem(${i})">移除</button></div>
+            <div class="text-xs text-muted">${it.spec} ｜ 現存 ${it.stockCai} / 警戒 ${it.minStockCai} 才</div>
+            <div style="display:flex; gap:6px; align-items:center; margin-top:5px; flex-wrap:wrap;">
+              <select style="flex:1; min-width:130px;" onchange="setRfqSupplier(${i}, this.value)">${supplierOptions(it.supplierId || '')}</select>
+              <input type="number" value="${it.suggestBf}" step="100" style="width:100px;" onchange="updateRfqItemBf(${i}, this.value)" />
+              <span class="text-xs mono">BF (${it.suggestMbf} MBF)</span></div></div>`;
+        }).join('');
+        html += `<div class="quote-item-box" style="margin-bottom:14px;">
+          <div class="flex-between" style="flex-wrap:wrap; gap:4px;"><strong>${sup ? '🏢 ' + sup.name : '⚠️ 未指定供應商'}</strong>
+            <span class="text-xs text-muted">${sup ? `${sup.email || '未填 Email'} ｜ ${sup.terms}` : '請用品項下方的下拉選單指定供應商'}</span></div>
+          ${items}
+          ${sup ? `<div class="form-grid" style="margin-top:8px;">
+            <div class="form-group"><label>櫃型</label><select onchange="setRfqMeta('${k}','cont',this.value)">
+              ${["20' GP", "40' GP", "40' HC", '散貨 LCL'].map(c => `<option ${c === meta.cont ? 'selected' : ''}>${c}</option>`).join('')}</select></div>
+            <div class="form-group"><label>預計出貨月份</label><input type="text" value="${escAttr(meta.ship)}" placeholder="例：2027-02" onchange="setRfqMeta('${k}','ship',this.value)" /></div></div>
+          <textarea rows="8" class="mono text-xs" readonly>${escAttr(rfqLetter(k))}</textarea>
+          <div style="display:flex; gap:6px; margin-top:6px;">
+            <button class="btn btn-gold btn-sm" style="flex:1;" onclick="copyRfqEnglish('${k}')">📋 複製英文詢價信</button>
+            <button class="btn btn-success btn-sm" style="flex:1;" onclick="downloadRfqCsv('${k}')">⬇️ 下載 CSV</button></div>
+          ${rfqFormalVisible ? rfqFormalCard(k) : ''}` : ''}
+        </div>`;
+      });
+      body.innerHTML = html;
+    }
+
+    function rfqFormalCard(k) {
+      const sup = supplierOf(k), meta = rfqMeta[k];
+      const rows = currentRfqList.filter(x => (x.supplierId || '') === k).map(it => `
+        <tr><td><strong>${it.enName}</strong><br><span style="font-size:11px; color:#64748b;">${it.spec}</span></td>
+        <td class="a4-text-right mono">${it.suggestBf.toLocaleString()}</td><td class="a4-text-right mono">${it.suggestMbf}</td></tr>`).join('');
+      return `<div class="a4-quote-sheet" style="margin-top:10px;">
+        <div class="a4-header-bar"><div><div class="a4-company-title">IMPORT TIMBER TRADING CO., LTD.</div>
+          <div style="font-size:11.5px; color:#64748b; margin-top:2px;">Hardwood Lumber Importer & Distributor ｜ Taiwan</div></div>
+          <div class="a4-doc-badge"><h2 style="font-size:15px; letter-spacing:1px;">REQUEST FOR QUOTATION</h2>
+          <div style="font-size:11px; color:#64748b;">Date: ${getTodayStr()}</div></div></div>
+        <div class="a4-meta-grid">
+          <div><strong>To Supplier:</strong> ${sup.name}</div><div><strong>Trade Terms:</strong> ${sup.terms}</div>
+          <div><strong>Container:</strong> ${meta.cont}</div><div><strong>Shipment:</strong> ${meta.ship || 'ASAP'}</div>
+          <div><strong>Moisture:</strong> KD 8% - 12%</div><div><strong>Payment:</strong> ${sup.payment}</div></div>
+        <table class="a4-table"><thead><tr><th>Species / Specification</th><th class="a4-text-right">Qty (BF)</th><th class="a4-text-right">Volume (MBF)</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+    }
+
+    function setRfqSupplier(i, val) {
+      const it = currentRfqList[i];
+      it.supplierId = val;
+      const sp = appState.species.find(x => x.id === it.id);
+      if (sp) { sp.supplierId = val; saveState(); }   // 記住此樹種的預設供應商
       renderRfqContent();
     }
-
-    function copyRfqEnglish() {
-      const txt = document.getElementById('rfq-email-text').value;
-      copyToClipboardFallback(txt, '英文詢價信已複製！可直接貼上 Email 或 WhatsApp');
+    function setRfqMeta(k, field, val) { (rfqMeta[k] = rfqMeta[k] || { cont: "40' HC", ship: '' })[field] = clean(val.trim()); renderRfqContent(); }
+    function removeRfqItem(i) { currentRfqList.splice(i, 1); renderRfqContent(); }
+    function addRfqItem() {
+      const sel = document.getElementById('rfq-add-sel');
+      const sp = sel && appState.species.find(x => x.id === sel.value);
+      if (!sp) { showToast('沒有可加入的樹種批次'); return; }
+      currentRfqList.push(rfqItemFromSpecies(sp));
+      renderRfqContent();
     }
-
+    function updateRfqItemBf(i, newBf) {
+      const val = Math.max(100, parseInt(newBf) || 100);
+      currentRfqList[i].suggestBf = val;
+      currentRfqList[i].suggestMbf = (val / 1000).toFixed(2);
+      renderRfqContent();
+    }
+    function copyRfqEnglish(k) { copyToClipboardFallback(rfqLetter(k), '英文詢價信已複製！可直接貼上 Email 或 WhatsApp'); }
     function toggleRfqFormalView() {
       rfqFormalVisible = !rfqFormalVisible;
-      document.getElementById('rfq-formal-card').style.display = rfqFormalVisible ? 'block' : 'none';
+      renderRfqContent();
       showToast(rfqFormalVisible ? '已展開正式詢價單卡片（可手機截圖）' : '已收合截圖預覽');
     }
-
-    function downloadRfqCsv() {
-      const headers = ['Chinese Name', 'English Name', 'Origin', 'Spec', 'Current Stock (Cai)', 'Threshold (Cai)', 'Order Qty (BF)', 'Order Qty (MBF)', 'Ref Cost (USD/MBF)'];
-      const rows = currentRfqList.map(it => [
-        csvCell(it.cleanName),
-        csvCell(it.enName),
-        csvCell(it.origin || ''),
-        csvCell(it.spec),
-        it.stockCai,
-        it.minStockCai,
-        it.suggestBf,
-        it.suggestMbf,
-        it.costMbf
+    function downloadRfqCsv(k) {
+      const sup = supplierOf(k);
+      const headers = ['Supplier', 'Chinese Name', 'English Name', 'Origin', 'Spec', 'Current Stock (Cai)', 'Threshold (Cai)', 'Order Qty (BF)', 'Order Qty (MBF)', 'Ref Cost (USD/MBF)'];
+      const rows = currentRfqList.filter(x => (x.supplierId || '') === k).map(it => [
+        csvCell(sup ? sup.name : ''), csvCell(it.cleanName), csvCell(it.enName), csvCell(it.origin || ''), csvCell(it.spec),
+        it.stockCai, it.minStockCai, it.suggestBf, it.suggestMbf, it.costMbf
       ]);
       const csvContent = '\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(new Blob([csvContent], { type: 'text/csv;charset=utf-8;' }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `Timber_RFQ_${getTodayStr()}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      a.download = `Timber_RFQ_${(sup ? sup.name : 'unassigned').replace(/[^\w\-]+/g, '_')}_${getTodayStr()}.csv`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
       URL.revokeObjectURL(url);
       showToast('已匯出 CSV 國外採購明細檔');
     }
